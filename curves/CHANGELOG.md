@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://book.async.rs/overview
 
 ## [Unreleased]
 ### Changed
-* BLS12-381 `Fq::from(u64)` converts the value to Montgomery form directly, instead of encoding it in 32 bytes and decoding them with a range check [#XXX](https://github.com/midnightntwrk/midnight-zk/pull/XXX)
+* BLS12-381 `Fq::from(u64)` converts the value to Montgomery form directly, instead of encoding it in 32 bytes and decoding them with a range check [#699](https://github.com/midnightntwrk/midnight-zk/pull/699)
 
 ## 0.4.0-rc.2
 ### Added
