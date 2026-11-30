@@ -187,6 +187,12 @@ If the comparison reports `VK HASH MISMATCH`, the change alters the circuits
 of those workloads, so the two sides do not prove the same thing. Say so in
 the pull request.
 
+## Recorded results
+
+[`results/`](results/README.md) keeps runs of that selection on `main`, one
+directory per machine, to follow the speed of the prover over time. Its README
+says how to add an entry and how to compare two of them.
+
 ## Caveats
 
 - **The timed section of `ivc_step` is a full `IvcProver::prove_step`**,
