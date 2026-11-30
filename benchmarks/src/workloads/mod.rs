@@ -15,7 +15,9 @@
 
 use crate::workload::Workload;
 
+pub mod aggregation;
 pub mod ecdsa;
+pub mod ivc;
 pub mod jwt;
 pub mod poseidon;
 pub mod schnorr;
@@ -31,6 +33,8 @@ pub fn registry() -> Vec<Box<dyn Workload>> {
         ecdsa::workloads(),
         schnorr::workloads(),
         jwt::workloads(),
+        aggregation::workloads(),
+        ivc::workloads(),
     ]
     .into_iter()
     .flatten()
