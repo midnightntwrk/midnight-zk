@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "commit": "2fb4db55797a",
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "logical_cores": 32,
+    "os": "linux x86_64"
+  },
+  "cases": [
+    {
+      "workload": "zswap_output",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "d1ebf5f33007c011015714c73491a99d91a8ca37b4cb8d24ea930e3f6cad9e55",
+      "proof_bytes": 4832,
+      "samples_ns": [
+        242583005,
+        245381682,
+        249383645,
+        252321895,
+        245873845
+      ],
+      "verify_ns": [
+        2324257,
+        2300012,
+        2044884,
+        2061536,
+        2020528
+      ]
+    },
+    {
+      "workload": "poseidon",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 14,
+      "vk_hash": "aac6a45a999562dc72b2157d8cb0e335f2e8d71f458c5974e17d9e3c0f619050",
+      "proof_bytes": 2912,
+      "samples_ns": [
+        267796368,
+        269524429,
+        271006717,
+        273109540,
+        267022808
+      ],
+      "verify_ns": [
+        1714585,
+        1606912,
+        1501274,
+        1489032,
+        1526882
+      ]
+    },
+    {
+      "workload": "sha_preimage",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "7ca5baf9aa04ec4b6511a7bd484d887701515347caa9714ea913e03fc9635156",
+      "proof_bytes": 4336,
+      "samples_ns": [
+        156100497,
+        161224894,
+        155141468,
+        165784974,
+        149177887
+      ],
+      "verify_ns": [
+        2066174,
+        1905553,
+        1874474,
+        2086352,
+        2020218
+      ]
+    },
+    {
+      "workload": "ecdsa",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 15,
+      "vk_hash": "8846ba2a2a93a1ef0f2f5a0efc8ff4f9786a38f8ab76dabaa49c8251b35b3ad0",
+      "proof_bytes": 9072,
+      "samples_ns": [
+        1778662810,
+        1786427879,
+        1793394882,
+        1787468269,
+        1792670262
+      ],
+      "verify_ns": [
+        3950978,
+        3483411,
+        3319163,
+        3302171,
+        3334202
+      ]
+    },
+    {
+      "workload": "schnorr",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 11,
+      "vk_hash": "1ef6645cf285ba712c836a932ed4137e38c858ef965d4fd04d4fe41cf361cd70",
+      "proof_bytes": 3296,
+      "samples_ns": [
+        100441049,
+        100523985,
+        103186297,
+        102431311,
+        101172942
+      ],
+      "verify_ns": [
+        1864897,
+        1750201,
+        1582267,
+        1569623,
+        1562439
+      ]
+    },
+    {
+      "workload": "jwt",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 17,
+      "vk_hash": "ec773bffd538ac95e993e7b64f2b2f1d4bffc8874dbecb936c0f0f9b8e2ecb83",
+      "proof_bytes": 8032,
+      "samples_ns": [
+        5069735114,
+        5073513628,
+        5068191068,
+        5065768590,
+        5057511592
+      ],
+      "verify_ns": [
+        3254654,
+        2931589,
+        2972225,
+        2982494,
+        2962226
+      ]
+    },
+    {
+      "workload": "aggregation",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 19,
+      "vk_hash": "7bede329fe2b23147678515118b2cff551e77f6458ee729ffe93413d6eee4c6b",
+      "proof_bytes": 6432,
+      "samples_ns": [
+        21669483298,
+        21657274749,
+        21635707497,
+        21714159795,
+        21679164296
+      ],
+      "verify_ns": [
+        3324816,
+        2827513,
+        2761850,
+        2719651,
+        2745169
+      ]
+    },
+    {
+      "workload": "ivc_step",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 19,
+      "vk_hash": "a35c5275c9a428cbf04b3396a66ff10206e2997ba9b609803748284954894bb1",
+      "proof_bytes": 6432,
+      "samples_ns": [
+        20911083517,
+        20875981929,
+        20830969352,
+        20892206982,
+        20907761867
+      ],
+      "verify_ns": [
+        10186657,
+        9913795,
+        9930837,
+        9899157,
+        10159415
+      ]
+    }
+  ]
+}
