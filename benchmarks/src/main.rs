@@ -22,7 +22,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use midnight_benchmarks::{
-    report,
+    compare, report,
     runner::{self, Config},
     workload::Pcs,
     workloads,
@@ -45,6 +45,12 @@ enum Command {
     /// Times the prover of the selected workloads. This is the default
     /// command.
     Run(RunArgs),
+    /// Compares two result files written with `run --json`.
+    Compare {
+        /// The baseline and the candidate result files.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -159,6 +165,7 @@ fn main() -> ExitCode {
         None => run(cli.run),
         Some(Command::Run(args)) => run(args),
         Some(Command::List) => list(),
+        Some(Command::Compare { args }) => compare::run(&args),
     }
 }
 
@@ -232,5 +239,15 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn compare_forwards_its_arguments() {
+        let Some(Command::Compare { args }) =
+            parse(&["compare", "a.json", "b.json", "--threshold", "5"]).unwrap().command
+        else {
+            panic!("expected the compare command");
+        };
+        assert_eq!(args, ["a.json", "b.json", "--threshold", "5"]);
     }
 }

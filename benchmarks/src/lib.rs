@@ -13,9 +13,10 @@
 
 //! Standard prover benchmarks for midnight-zk.
 //!
-//! [`workloads::registry`] lists the circuits and [`runner`] times their
-//! prover and verifier.
+//! [`workloads::registry`] lists the circuits, [`runner`] times their prover
+//! and verifier, and [`compare`] compares two runs.
 
+pub mod compare;
 pub mod report;
 pub mod results;
 pub mod runner;
