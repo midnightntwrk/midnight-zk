@@ -13,10 +13,9 @@
 
 //! The `ivc` workloads: one step of an incrementally verifiable computation.
 //!
-//! The IVC circuit of `midnight-aggregation` verifies its own proofs, which
-//! the library commits with [`ivc::PCS`] (fflonk with up to 8 polynomials per
-//! commitment), so the workload runs under that scheme only, at the smallest
-//! size that fits it, 2^15 rows.
+//! The IVC circuit of the published `midnight-aggregation` verifies its own
+//! proofs, which the library commits with KZG, so the workload runs under
+//! that scheme only, at the smallest size that fits it, 2^19 rows.
 //!
 //! A step of the library also verifies the previous proof off-circuit and
 //! draws its blinding factors from the operating system, so the timed section
@@ -48,7 +47,7 @@ type F = midnight_curves::Fq;
 
 /// The logarithm of the number of rows of the smallest IVC circuit that fits
 /// the in-circuit verifier and the transition.
-const K: u32 = 15;
+const K: u32 = 19;
 
 /// The number of Poseidon iterations per step.
 const POSEIDON_ITERATIONS: usize = 50;
@@ -73,7 +72,7 @@ struct PreparedIvc<T: Ivc> {
 impl<T: Ivc> PreparedIvc<T> {
     /// Generates the keys of the IVC circuit and proves the warm-up steps.
     fn new(ctx: T::Context, witness: T::Witness) -> Self {
-        let (mut prover, verifier) = ivc::setup::<T>(srs::load::<ivc::PCS>(K), K, ctx);
+        let (mut prover, verifier) = ivc::setup::<T>(srs::load(K), K, ctx);
         for _ in 0..WARM_UP_STEPS {
             prover.prove_step(witness.clone()).expect("the warm-up steps are valid");
         }
@@ -120,15 +119,11 @@ impl Workload for IvcStep {
     }
 
     fn supported_pcs(&self) -> Vec<Pcs> {
-        vec![Pcs::of::<ivc::PCS>()]
+        vec![Pcs::Kzg]
     }
 
     fn setup(&self, pcs: Pcs) -> Box<dyn Prepared> {
-        assert_eq!(
-            pcs,
-            Pcs::of::<ivc::PCS>(),
-            "the IVC proves under its own scheme only"
-        );
+        assert_eq!(pcs, Pcs::Kzg, "the published IVC proves under KZG only");
         Box::new(PreparedIvc::<PoseidonChain>::new((), ()))
     }
 }
@@ -227,8 +222,7 @@ impl IvcTransition for PoseidonChain {
     fn arch() -> ZkStdLibArch {
         ZkStdLibArch {
             poseidon: true,
-            nb_arith_cols: 9,
-            nb_range_check_groups: 3,
+            nr_pow2range_cols: 4,
             ..ZkStdLibArch::default()
         }
     }
@@ -297,10 +291,10 @@ mod tests {
     fn required_k(k: u32) -> u32 {
         let mut cs = ConstraintSystem::default();
         let arch = IvcCircuit::<PoseidonChain>::arch();
-        ZkStdLib::configure(&mut cs, (arch, arch.range_check_bit_len(k)));
+        ZkStdLib::configure(&mut cs, (arch, (k - 1) as u8));
         let domain = EvaluationDomain::new(cs.degree() as u32, k);
-        let relation = IvcCircuit::<PoseidonChain>::new(domain, cs.into_finalized(), ());
-        midnight_zk_stdlib::cost_model::<_, ivc::PCS>(&relation, Some(k), false).k
+        let relation = IvcCircuit::<PoseidonChain>::new(domain, cs, ());
+        midnight_zk_stdlib::cost_model(&relation, Some(k)).k
     }
 
     #[test]

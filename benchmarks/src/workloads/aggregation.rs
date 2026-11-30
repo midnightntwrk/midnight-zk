@@ -18,22 +18,23 @@
 //! accumulator of their verification, whose pairing check is left to the
 //! verifier.
 //!
-//! The inner proofs are committed with fflonk, the cheapest scheme to verify
-//! in-circuit. The scheme under benchmark is the one of the outer proof.
+//! The inner and the outer proofs are committed with KZG, the only scheme of
+//! the published crates.
 
+use group::Group;
 use midnight_circuits::{
-    hash::poseidon::{PoseidonChip, PoseidonState},
+    hash::poseidon::PoseidonState,
     instructions::{AssignmentInstructions, PublicInputInstructions},
     types::{AssignedByte, Instantiable},
-    verifier::{self, Accumulator, AssignedAccumulator, AssignedVk, InCircuitTranscript},
+    verifier::{self, Accumulator, AssignedAccumulator, AssignedVk, BlstrsEmulation},
 };
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::{self, ConstraintSystem, Error},
-    poly::EvaluationDomain,
+    poly::{EvaluationDomain, kzg::KZGCommitmentScheme},
     transcript::{CircuitTranscript, Transcript},
 };
-use midnight_zk_stdlib::{FflonkKZG, MidnightVK, Relation, ZkStdLib, ZkStdLibArch};
+use midnight_zk_stdlib::{MidnightVK, Relation, ZkStdLib, ZkStdLibArch};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use sha2::Digest;
@@ -43,18 +44,20 @@ use crate::{
     workload::{RelationCase, Workload, relation_workload},
 };
 
+type S = BlstrsEmulation;
 type E = midnight_curves::Bls12;
 type F = midnight_curves::Fq;
+type C = midnight_curves::G1Projective;
 
-/// The commitment scheme of the inner proofs.
-type InnerPcs = FflonkKZG<4>;
+/// The name of the inner verifying key in the accumulators.
+const VK_NAME: &str = "inner_vk";
 
 /// The number of inner proofs that the circuit aggregates.
 const BATCH_SIZE: usize = 2;
 
 /// The logarithm of the number of rows of the aggregation circuit, the
 /// smallest size that fits it.
-const K: u32 = 16;
+const K: u32 = 19;
 
 /// The logarithm of the number of rows of the inner circuit.
 const INNER_K: u32 = 13;
@@ -72,10 +75,10 @@ pub fn workloads() -> Vec<Box<dyn Workload>> {
 fn aggregation() -> RelationCase<Aggregation> {
     let mut rng = ChaCha8Rng::seed_from_u64(0);
 
-    let params = srs::load::<InnerPcs>(INNER_K);
-    let vk = midnight_zk_stdlib::setup_vk::<_, InnerPcs>(&params, &ShaPreimage);
+    let params = srs::load(INNER_K);
+    let vk = midnight_zk_stdlib::setup_vk(&params, &ShaPreimage);
     let pk = midnight_zk_stdlib::setup_pk(&ShaPreimage, &vk);
-    let fixed_bases = verifier::fixed_bases::<E, InnerPcs>(vk.vk());
+    let fixed_bases = verifier::fixed_bases::<S>(VK_NAME, vk.vk());
 
     let mut statements = Vec::with_capacity(BATCH_SIZE);
     let mut proofs = Vec::with_capacity(BATCH_SIZE);
@@ -83,7 +86,7 @@ fn aggregation() -> RelationCase<Aggregation> {
     for _ in 0..BATCH_SIZE {
         let preimage: [u8; 24] = rng.r#gen();
         let digest: [u8; 32] = sha2::Sha256::digest(preimage).into();
-        let proof = midnight_zk_stdlib::prove::<ShaPreimage, PoseidonState<F>, InnerPcs>(
+        let proof = midnight_zk_stdlib::prove::<ShaPreimage, PoseidonState<F>>(
             &params,
             &pk,
             &ShaPreimage,
@@ -94,23 +97,25 @@ fn aggregation() -> RelationCase<Aggregation> {
         .expect("proving a satisfied relation cannot fail");
 
         let mut transcript = CircuitTranscript::<PoseidonState<F>>::init_from_bytes(&proof);
-        let dual_msm = plonk::prepare::<F, InnerPcs, CircuitTranscript<PoseidonState<F>>>(
-            vk.vk(),
-            &[],
-            &[
-                &[],
-                &ShaPreimage::format_instance(&digest).expect("valid instance"),
-            ],
-            &mut transcript,
-        )
-        .expect("the inner proof is well-formed");
+        let dual_msm =
+            plonk::prepare::<F, KZGCommitmentScheme<E>, CircuitTranscript<PoseidonState<F>>>(
+                vk.vk(),
+                &[&[C::identity()]],
+                &[&[&ShaPreimage::format_instance(&digest).expect("valid instance")]],
+                &mut transcript,
+            )
+            .expect("the inner proof is well-formed");
 
         statements.push(digest);
         proofs.push(proof);
-        accs.push(Accumulator::from_dual_msm(dual_msm, &fixed_bases));
+        accs.push(Accumulator::<S>::from_dual_msm(
+            dual_msm,
+            VK_NAME,
+            &fixed_bases,
+        ));
     }
 
-    let mut acc = Accumulator::accumulate::<PoseidonChip<F>>(&accs);
+    let mut acc = Accumulator::accumulate(&accs);
     acc.collapse();
     assert!(
         acc.check(&params.verifier_params(), &fixed_bases),
@@ -119,7 +124,7 @@ fn aggregation() -> RelationCase<Aggregation> {
 
     let mut cs = ConstraintSystem::default();
     let arch = ShaPreimage.used_chips();
-    ZkStdLib::configure(&mut cs, (arch, arch.range_check_bit_len(INNER_K)));
+    ZkStdLib::configure(&mut cs, (arch, (INNER_K - 1) as u8));
     let relation = Aggregation {
         inner_domain: EvaluationDomain::new(cs.degree() as u32, INNER_K),
         inner_vk: vk,
@@ -179,12 +184,12 @@ impl Relation for ShaPreimage {
 #[derive(Clone, Debug)]
 struct Aggregation {
     inner_domain: EvaluationDomain<F>,
-    inner_vk: MidnightVK<InnerPcs>,
+    inner_vk: MidnightVK,
 }
 
 impl Relation for Aggregation {
     /// The inner statements and the accumulator of their verification.
-    type Instance = (Vec<[u8; 32]>, Accumulator<E>);
+    type Instance = (Vec<[u8; 32]>, Accumulator<S>);
     /// The inner proofs.
     type Witness = Vec<Vec<u8>>;
     type Error = Error;
@@ -194,7 +199,7 @@ impl Relation for Aggregation {
         for statement in statements {
             pis.extend(ShaPreimage::format_instance(statement)?);
         }
-        pis.extend(AssignedAccumulator::<E>::as_public_input(acc));
+        pis.extend(AssignedAccumulator::<S>::as_public_input(acc));
         Ok(pis)
     }
 
@@ -205,14 +210,18 @@ impl Relation for Aggregation {
         instance: Value<Self::Instance>,
         witness: Value<Self::Witness>,
     ) -> Result<(), Error> {
-        let verifier = std_lib.verifier::<InnerPcs>();
+        let verifier = std_lib.verifier();
 
-        let inner_vk: AssignedVk<F, InnerPcs> = verifier.assign_fixed_vk(
+        let inner_vk: AssignedVk<S> = verifier.assign_fixed_vk(
             layouter,
+            VK_NAME,
             &self.inner_domain,
             self.inner_vk.vk().cs(),
             self.inner_vk.vk().transcript_repr(),
         )?;
+
+        // The inner circuit has no committed instance.
+        let id_point = std_lib.bls12_381().assign_fixed(layouter, C::identity())?;
 
         let mut accs = Vec::with_capacity(BATCH_SIZE);
         for i in 0..BATCH_SIZE {
@@ -227,42 +236,29 @@ impl Relation for Aggregation {
                 .iter()
                 .try_for_each(|x| std_lib.constrain_as_public_input(layouter, x))?;
 
-            let mut transcript = std_lib.verifier_transcript();
-            transcript
-                .init_with_proof(layouter, witness.as_ref().map(|proofs| proofs[i].clone()))?;
             accs.push(verifier.prepare(
                 layouter,
                 &inner_vk,
-                &[],
-                &[&[], &statement],
-                &mut transcript,
+                std::slice::from_ref(&id_point),
+                &[&statement],
+                witness.as_ref().map(|proofs| proofs[i].clone()),
             )?);
         }
 
-        let mut acc = AssignedAccumulator::accumulate(
-            layouter,
-            std_lib.bls12_381(),
-            std_lib.bls12_381().scalar_field_chip(),
-            std_lib.poseidon_chip(),
-            &accs,
-        )?;
+        let mut acc = verifier.accumulate(layouter, &accs)?;
         acc.collapse(
             layouter,
             std_lib.bls12_381(),
             std_lib.bls12_381().scalar_field_chip(),
         )?;
-        acc.constrain_as_public_input(
-            layouter,
-            std_lib.bls12_381(),
-            std_lib.bls12_381().scalar_field_chip(),
-        )
+        verifier.constrain_as_public_input(layouter, &acc)
     }
 
     fn used_chips(&self) -> ZkStdLibArch {
         ZkStdLibArch {
             poseidon: true,
             bls12_381: true,
-            nb_range_check_groups: 1,
+            nr_pow2range_cols: 4,
             ..ZkStdLibArch::default()
         }
     }

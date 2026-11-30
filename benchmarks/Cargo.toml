@@ -1,33 +1,33 @@
 [package]
 name = "midnight-benchmarks"
 version = "0.0.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-description = "Standard prover benchmarks for midnight-zk"
+edition = "2024"
+rust-version = "1.90.0"
+license = "Apache-2.0"
+description = "Standard prover benchmarks for midnight-zk, against the crates published on crates.io"
 publish = false
 
-[lints]
-workspace = true
+# A workspace of its own: the `[patch.crates-io]` of the repository's
+# workspace would replace the published crates with the local ones.
+[workspace]
 
 [dependencies]
-midnight-curves = { path = "../curves" }
-midnight-proofs = { path = "../proofs", default-features = false, features = [
+midnight-curves = "=0.3.1"
+midnight-proofs = { version = "=0.8.3", default-features = false, features = [
     "circuit-params",
     "committed-instances",
 ] }
-midnight-circuits = { path = "../circuits", features = ["testing"] }
-midnight-zk-stdlib = { path = "../zk_stdlib" }
-midnight-aggregation = { path = "../aggregation" }
+midnight-circuits = { version = "=7.3.0", features = ["testing"] }
+midnight-zk-stdlib = "=2.4.0"
+midnight-aggregation = "=0.1.0"
 
-ff = { workspace = true }
-group = { workspace = true }
-rand = { workspace = true }
-rand_chacha = { workspace = true }
-rayon = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-blake2b_simd = { workspace = true }
-sha2 = { workspace = true }
+ff = "0.13"
+group = "0.13"
+rand = "0.8"
+rand_chacha = "0.3"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+blake2b_simd = "1"
+sha2 = "0.10.9"
 clap = { version = "4.6", features = ["derive"] }
-

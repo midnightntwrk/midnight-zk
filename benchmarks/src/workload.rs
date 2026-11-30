@@ -16,8 +16,9 @@
 use std::fmt;
 
 use ff::PrimeField;
-use midnight_proofs::utils::SerdeFormat;
-use midnight_zk_stdlib::{FflonkKZG, KZG, MidnightPCS, MidnightPK, MidnightVK, Relation};
+use midnight_curves::Bls12;
+use midnight_proofs::{poly::kzg::params::ParamsKZG, utils::SerdeFormat};
+use midnight_zk_stdlib::{MidnightPK, MidnightVK, Relation};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
@@ -85,12 +86,6 @@ impl Pcs {
         }
     }
 
-    /// The scheme that `PCS` implements.
-    pub fn of<PCS: MidnightPCS>() -> Pcs {
-        // The identifier of a stdlib scheme is its `LOG2_T_MAX`, 0 for KZG.
-        Pcs::ALL[usize::from(PCS::ID)]
-    }
-
     /// Whether circuits of size `2^k` fit in the available SRS under this
     /// scheme, which needs `T_MAX` times as many points as rows.
     pub fn fits(self, k: u32) -> bool {
@@ -138,7 +133,7 @@ pub trait Prepared: Send {
 ///
 /// The digest covers the serialized key and its transcript representation.
 /// The latter commits to the constraint system, which the former omits.
-pub fn vk_hash<PCS: MidnightPCS>(vk: &MidnightVK<PCS>) -> String {
+pub fn vk_hash(vk: &MidnightVK) -> String {
     let mut bytes = Vec::new();
     vk.write(&mut bytes, SerdeFormat::RawBytes)
         .expect("writing to a Vec cannot fail");
@@ -190,17 +185,15 @@ where
     fn supported_pcs(&self) -> Vec<Pcs> {
         let case = (self.build)();
         let k = case.k.unwrap_or_else(|| midnight_zk_stdlib::optimal_k(&case.relation));
-        Pcs::ALL.into_iter().filter(|pcs| pcs.fits(k)).collect()
+        // The published stdlib only has KZG.
+        [Pcs::Kzg].into_iter().filter(|pcs| pcs.fits(k)).collect()
     }
 
     fn setup(&self, pcs: Pcs) -> Box<dyn Prepared> {
         let case = (self.build)();
         match pcs {
-            Pcs::Kzg => primed(PreparedRelation::<R, KZG>::new(case)),
-            Pcs::FflonkT2 => primed(PreparedRelation::<R, FflonkKZG<1>>::new(case)),
-            Pcs::FflonkT4 => primed(PreparedRelation::<R, FflonkKZG<2>>::new(case)),
-            Pcs::FflonkT8 => primed(PreparedRelation::<R, FflonkKZG<3>>::new(case)),
-            Pcs::FflonkT16 => primed(PreparedRelation::<R, FflonkKZG<4>>::new(case)),
+            Pcs::Kzg => primed(PreparedRelation::<R>::new(case)),
+            _ => panic!("{pcs} is not available in the published stdlib"),
         }
     }
 }
@@ -212,19 +205,19 @@ fn primed(mut prepared: impl Prepared + 'static) -> Box<dyn Prepared> {
     Box::new(prepared)
 }
 
-struct PreparedRelation<R: Relation, PCS: MidnightPCS> {
+struct PreparedRelation<R: Relation> {
     case: RelationCase<R>,
-    params: PCS::Parameters,
-    vk: MidnightVK<PCS>,
-    pk: MidnightPK<R, PCS>,
+    params: ParamsKZG<Bls12>,
+    vk: MidnightVK,
+    pk: MidnightPK<R>,
     rng: ChaCha8Rng,
 }
 
-impl<R: Relation, PCS: MidnightPCS> PreparedRelation<R, PCS> {
+impl<R: Relation> PreparedRelation<R> {
     fn new(case: RelationCase<R>) -> Self {
         let k = case.k.unwrap_or_else(|| midnight_zk_stdlib::optimal_k(&case.relation));
-        let params = srs::load::<PCS>(k);
-        let vk = midnight_zk_stdlib::setup_vk::<R, PCS>(&params, &case.relation);
+        let params = srs::load(k);
+        let vk = midnight_zk_stdlib::setup_vk(&params, &case.relation);
         let pk = midnight_zk_stdlib::setup_pk(&case.relation, &vk);
         let rng = ChaCha8Rng::seed_from_u64(0);
         Self {
@@ -237,12 +230,11 @@ impl<R: Relation, PCS: MidnightPCS> PreparedRelation<R, PCS> {
     }
 }
 
-impl<R, PCS> Prepared for PreparedRelation<R, PCS>
+impl<R> Prepared for PreparedRelation<R>
 where
     R: Relation + Send,
     R::Instance: Send,
     R::Witness: Send,
-    PCS: MidnightPCS,
 {
     fn k(&self) -> u32 {
         self.vk.k() as u32
@@ -253,7 +245,7 @@ where
     }
 
     fn prove(&mut self) -> Vec<u8> {
-        midnight_zk_stdlib::prove::<R, TranscriptHash, PCS>(
+        midnight_zk_stdlib::prove::<R, TranscriptHash>(
             &self.params,
             &self.pk,
             &self.case.relation,
@@ -265,8 +257,8 @@ where
     }
 
     fn verify(&self, proof: &[u8]) -> bool {
-        midnight_zk_stdlib::verify::<R, TranscriptHash, PCS>(
-            &PCS::get_verifier_params(&self.params),
+        midnight_zk_stdlib::verify::<R, TranscriptHash>(
+            &self.params.verifier_params(),
             &self.vk,
             &self.case.instance,
             None,
@@ -331,11 +323,6 @@ mod tests {
 
     #[test]
     fn pcs_matches_the_stdlib_schemes() {
-        assert_eq!(Pcs::of::<KZG>(), Pcs::Kzg);
-        assert_eq!(Pcs::of::<FflonkKZG<1>>(), Pcs::FflonkT2);
-        assert_eq!(Pcs::of::<FflonkKZG<2>>(), Pcs::FflonkT4);
-        assert_eq!(Pcs::of::<FflonkKZG<3>>(), Pcs::FflonkT8);
-        assert_eq!(Pcs::of::<FflonkKZG<4>>(), Pcs::FflonkT16);
         for pcs in Pcs::ALL {
             assert_eq!(pcs.name().strip_prefix("fflonk-t").map(|t| t.parse()), {
                 (pcs != Pcs::Kzg).then(|| Ok(1u32 << pcs.log2_t_max()))
@@ -348,20 +335,18 @@ mod tests {
     }
 
     #[test]
-    fn relation_workload_proves_under_every_pcs() {
+    fn relation_workload_proves_under_kzg() {
         let workload = relation_workload("identity", || RelationCase {
             relation: Identity,
             instance: F::from(7),
             witness: F::from(7),
             k: None,
         });
-        assert_eq!(workload.supported_pcs(), Pcs::ALL);
-        for pcs in Pcs::ALL {
-            let mut prepared = workload.setup(pcs);
-            let proof = prepared.prove();
-            assert!(prepared.verify(&proof), "{pcs}");
-            assert!(!prepared.verify(&proof[1..]), "{pcs}");
-            assert_eq!(prepared.vk_hash().len(), 64);
-        }
+        assert_eq!(workload.supported_pcs(), [Pcs::Kzg]);
+        let mut prepared = workload.setup(Pcs::Kzg);
+        let proof = prepared.prove();
+        assert!(prepared.verify(&proof));
+        assert!(!prepared.verify(&proof[1..]));
+        assert_eq!(prepared.vk_hash().len(), 64);
     }
 }

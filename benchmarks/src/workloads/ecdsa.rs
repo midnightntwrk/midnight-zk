@@ -133,7 +133,7 @@ impl Relation for EthereumSigExample {
         ZkStdLibArch {
             keccak_256: true,
             secp256k1: true,
-            nb_range_check_groups: 1,
+            nr_pow2range_cols: 4,
             ..ZkStdLibArch::default()
         }
     }
@@ -218,12 +218,5 @@ mod tests {
     #[test]
     fn kzg() {
         check(Pcs::Kzg);
-    }
-
-    #[test]
-    #[ignore = "takes over a minute"]
-    fn fflonk() {
-        check(Pcs::FflonkT4);
-        check(Pcs::FflonkT16);
     }
 }

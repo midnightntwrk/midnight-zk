@@ -1,7 +1,9 @@
 [workspace]
 resolver = "2"
 
-members = ["proofs", "curves", "circuits", "aggregation", "zk_stdlib", "benchmarks"]
+members = ["proofs", "curves", "circuits", "aggregation", "zk_stdlib"]
+# `benchmarks` builds against the crates published on crates.io, see its Cargo.toml.
+exclude = ["benchmarks"]
 
 [workspace.package]
 license = "Apache-2.0"

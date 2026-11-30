@@ -209,10 +209,4 @@ mod tests {
     fn kzg() {
         check(Pcs::Kzg);
     }
-
-    #[test]
-    fn fflonk() {
-        check(Pcs::FflonkT4);
-        check(Pcs::FflonkT16);
-    }
 }

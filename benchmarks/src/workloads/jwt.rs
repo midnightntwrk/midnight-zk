@@ -143,7 +143,7 @@ impl Relation for FullCredential {
             secp256k1: true,
             base64: true,
             automaton: true,
-            nb_range_check_groups: 1,
+            nr_pow2range_cols: 3,
             ..ZkStdLibArch::default()
         }
     }
@@ -347,12 +347,9 @@ mod tests {
     }
 
     #[test]
-    fn only_small_fflonk_chunks_fit_the_srs() {
+    fn only_kzg_is_supported() {
         for workload in super::workloads() {
-            assert_eq!(
-                workload.supported_pcs(),
-                [Pcs::Kzg, Pcs::FflonkT2, Pcs::FflonkT4]
-            );
+            assert_eq!(workload.supported_pcs(), [Pcs::Kzg]);
         }
     }
 }

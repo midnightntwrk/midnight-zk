@@ -1,5 +1,25 @@
 # Prover benchmarks
 
+> **This branch measures the published crates.** The crate is built here
+> against the versions on crates.io, `midnight-proofs` 0.8.3,
+> `midnight-circuits` 7.3.0, `midnight-zk-stdlib` 2.4.0 and
+> `midnight-aggregation` 0.1.0, to record their speed in
+> `benchmarks/results/`. It differs from the crate on `main` as follows, and
+> the rest of this file describes `main`:
+>
+> - It is a workspace of its own, with those versions pinned, because the
+>   `[patch.crates-io]` of the repository would replace them with the local
+>   crates. Run it from this directory, without `-p`:
+>   `cargo run --release -- run --threads max`.
+> - The published crates only have KZG, so every workload runs under `kzg`.
+> - They have the previous range-check chip. The workloads use the number of
+>   range-check columns of the published examples: 4 for `ecdsa`,
+>   `aggregation` and `ivc_step`, 3 for `jwt`.
+> - `aggregation` verifies two KZG proofs in-circuit and needs k = 19, and
+>   `ivc_step` needs k = 19 under KZG. On `main` they run at k = 16 and
+>   k = 15.
+> - The verifying keys of all workloads differ from those on `main`.
+
 `midnight-benchmarks` times the prover on a fixed set of circuits, so that a
 change to the proof system can be measured the same way every time. It
 provides:

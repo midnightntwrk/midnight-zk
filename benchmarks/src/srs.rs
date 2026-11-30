@@ -17,7 +17,6 @@ use std::{env, fs::File, io::BufReader, path::PathBuf};
 
 use midnight_curves::Bls12;
 use midnight_proofs::{poly::kzg::params::ParamsKZG, utils::SerdeFormat};
-use midnight_zk_stdlib::MidnightPCS;
 
 /// The largest Filecoin SRS available, as a power of two.
 pub const MAX_SRS_K: u32 = 19;
@@ -31,14 +30,14 @@ pub fn srs_dir() -> PathBuf {
     }
 }
 
-/// Loads the parameters of `PCS` for circuits of size `2^k`, built from
-/// Filecoin's SRS.
+/// Loads the KZG parameters for circuits of size `2^k`, built from Filecoin's
+/// SRS.
 ///
-/// Reads `bls_filecoin_2p<j>` for `j = PCS::srs_k(k)` if present, and
+/// Reads `bls_filecoin_2p<k>` if present, and
 /// otherwise truncates `bls_filecoin_2p19`. It never writes to the directory,
 /// so concurrent runs cannot observe a partial file.
-pub fn load<PCS: MidnightPCS>(k: u32) -> PCS::Parameters {
-    let j = PCS::srs_k(k);
+pub fn load(k: u32) -> ParamsKZG<Bls12> {
+    let j = k;
     assert!(j <= MAX_SRS_K, "no SRS of size 2^{j} is available");
     let dir = srs_dir();
     let exact = dir.join(format!("bls_filecoin_2p{j}"));
@@ -54,8 +53,8 @@ pub fn load<PCS: MidnightPCS>(k: u32) -> PCS::Parameters {
         )
     });
     let mut srs =
-        ParamsKZG::<Bls12>::read(&mut BufReader::new(file), SerdeFormat::RawBytesUnchecked)
+        ParamsKZG::<Bls12>::read_custom(&mut BufReader::new(file), SerdeFormat::RawBytesUnchecked)
             .expect("failed to read the SRS");
     srs.downsize(j);
-    srs.into()
+    srs
 }
