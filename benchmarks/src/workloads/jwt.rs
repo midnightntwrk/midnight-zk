@@ -1,7 +1,20 @@
-//! Full example of a proof of validity and attributed in a ECDSA signed
-//! credential.
+// This file is part of MIDNIGHT-ZK.
+// Copyright (C) Midnight Foundation
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 (the "License");
+// You may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-use std::{io::Write, time::Instant};
+//! The `jwt` workload: validity of a 2.5 kB JWT credential signed with ECDSA
+//! over secp256k1. It checks the signature of the issuer, decodes the
+//! Base64 body, checks two attributes of the JSON and proves knowledge of the
+//! secret key of the holder.
 
 use midnight_circuits::{
     CircuitField,
@@ -12,7 +25,7 @@ use midnight_circuits::{
         RangeCheckInstructions,
     },
     parsing::{DateFormat, Separator},
-    testing_utils::ecdsa::{ECDSASig, FromBase64, PublicKey},
+    testing_utils::ecdsa::{ECDSASig, Ecdsa, FromBase64, PublicKey},
     types::{AssignedByte, AssignedForeignPoint, AssignedNative, InnerValue, Instantiable},
 };
 use midnight_curves::k256::{Fq as K256Scalar, K256};
@@ -20,25 +33,22 @@ use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
 };
-use midnight_zk_stdlib::{Relation, ZkStdLib, ZkStdLibArch, utils::plonk_api::srs_for_test};
-use num_bigint::BigUint;
-use rand::rngs::OsRng;
-use utils::{read_credential, split_blob, verify_credential_sig};
+use midnight_zk_stdlib::{Relation, ZkStdLib, ZkStdLibArch};
+use sha2::Digest;
 
-#[path = "./utils.rs"]
-mod utils;
+use crate::workload::{RelationCase, Workload, relation_workload};
+
 type F = midnight_curves::Fq;
 
-const CRED_PATH: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/examples/identity/jwt/credentials/2k-credential"
-);
+/// The credential, a JWT followed by a line feed.
+const CREDENTIAL: &[u8] =
+    include_bytes!("../../../zk_stdlib/examples/identity/jwt/credentials/2k-credential");
 
-// Public Key of the issuer, signer of the credential.
+/// The public key of the issuer, who signed the credential.
 const PUB_KEY: &[u8] =
     b"_bDXlQJ636HHOvXSe-flG0f-OkkRu8Jusm93PB2GBjoykg753nsOiW1vhEpCnxxybkMdarJLXIUJIYw1K2emQI";
 
-// Secret key of the credential holder (big-endian bytes).
+/// The secret key of the holder of the credential, in big-endian.
 const HOLDER_SK_BYTES: [u8; 32] = [
     0xc4, 0xe0, 0x5a, 0x8e, 0xc1, 0x68, 0x35, 0xce, 0x36, 0xf0, 0x9f, 0xcb, 0x94, 0x10, 0x08, 0x33,
     0xc8, 0x2d, 0xba, 0xe7, 0x85, 0xc0, 0x08, 0x36, 0x87, 0xc2, 0x51, 0xf4, 0x0a, 0xc6, 0xa5, 0x5e,
@@ -47,20 +57,22 @@ const HOLDER_SK_BYTES: [u8; 32] = [
 const HEADER_LEN: usize = 38;
 const PAYLOAD_LEN: usize = 2463;
 
-// Issuer Public Key.
 type PK = K256;
-// Credential payload.
 type Payload = [u8; PAYLOAD_LEN];
-// Holder secret key.
 type SK = K256Scalar;
 
-#[derive(Clone, Default)]
-pub struct FullCredential;
-
 const VALID_NAME: &[u8] = b"Alice";
-const NAME_LEN: usize = VALID_NAME.len(); // TODO: this value should not be fixed.
+const NAME_LEN: usize = VALID_NAME.len();
 const BIRTHDATE_LEN: usize = 10;
 const COORD_LEN: usize = 43;
+
+/// Birth dates must be before this one, written as `YYYYMMDD`.
+const BIRTHDATE_LIMIT: u64 = 20_040_101;
+
+/// Knowledge of a credential signed by the public issuer, whose holder is
+/// called Alice, was born before 2004 and whose secret key is known.
+#[derive(Clone, Default)]
+pub struct FullCredential;
 
 impl Relation for FullCredential {
     type Instance = PK;
@@ -83,43 +95,31 @@ impl Relation for FullCredential {
 
         let b64_chip = std_lib.base64();
 
-        // Assign the PK as public input.
         let pk = secp256k1_curve.assign(layouter, instance)?;
         secp256k1_curve.constrain_as_public_input(layouter, &pk)?;
 
         let payload = witness.map(|(payload, _, _)| payload).transpose_array();
         let (sig, sk) = witness.map(|(_, sig, sk)| (sig, sk)).unzip();
 
-        // Assign payload.
         let payload = std_lib.assign_many(layouter, &payload)?;
 
-        // Verify credential signature.
         Self::verify_ecdsa(std_lib, layouter, pk, &payload, sig)?;
 
-        // Decode Base64 JSON.
         let json =
             b64_chip.decode_base64(layouter, &payload[HEADER_LEN + 1..PAYLOAD_LEN], false)?;
 
-        // Check Name.
         let name = Self::get_property(std_lib, layouter, &json, b"givenName", NAME_LEN)?;
         Self::assert_str_match(std_lib, layouter, &name, VALID_NAME)?;
 
-        // Check birth date.
         let birthdate = Self::get_property(std_lib, layouter, &json, b"birthDate", BIRTHDATE_LEN)?;
-        let limit = Date {
-            day: 1,
-            month: 1,
-            year: 2004,
-        };
-        Self::assert_date_before(std_lib, layouter, &birthdate, limit)?;
+        Self::assert_date_before(std_lib, layouter, &birthdate, BIRTHDATE_LIMIT)?;
 
-        // Get holder public key.
+        // The public key of the holder.
         let x = Self::get_property(std_lib, layouter, &json, b"x", COORD_LEN)?;
         let y = Self::get_property(std_lib, layouter, &json, b"y", COORD_LEN)?;
         let x_val = b64_chip.decode_base64url(layouter, &x, false)?;
         let y_val = b64_chip.decode_base64url(layouter, &y, false)?;
 
-        // Check knowledge of corresponding sk.
         let x_coord = secp256k1_curve
             .base_field_chip()
             .assigned_from_be_bytes(layouter, &x_val[..32])?;
@@ -134,9 +134,7 @@ impl Relation for FullCredential {
         let generator: AssignedForeignPoint<_, K256, MultiEmulationParams> =
             secp256k1_curve.assign_fixed(layouter, K256::generator())?;
         let must_be_pk = secp256k1_curve.msm(layouter, &[holder_sk], &[generator])?;
-        secp256k1_curve.assert_equal(layouter, &holder_pk, &must_be_pk)?;
-
-        Ok(())
+        secp256k1_curve.assert_equal(layouter, &holder_pk, &must_be_pk)
     }
 
     fn used_chips(&self) -> ZkStdLibArch {
@@ -172,13 +170,11 @@ impl FullCredential {
         let secp256k1_scalar = secp256k1_curve.scalar_field_chip();
         let secp256k1_base = secp256k1_curve.base_field_chip();
 
-        // Assign the message and hash it.
         let msg_hash: AssignedField<_, _, _> = {
             let hash_bytes = std_lib.sha2_256(layouter, message)?;
             secp256k1_scalar.assigned_from_be_bytes(layouter, &hash_bytes)?
         };
 
-        // Assign the signature.
         let r_value = sig.map(|sig| sig.get_r());
         let r_le_bytes = std_lib.assign_many(layouter, &r_value.transpose_array())?;
         let s = secp256k1_scalar.assign(layouter, sig.map(|sig| sig.get_s()))?;
@@ -186,8 +182,7 @@ impl FullCredential {
         let r_as_scalar = secp256k1_scalar.assigned_from_le_bytes(layouter, &r_le_bytes)?;
         let r_as_base = secp256k1_base.assigned_from_le_bytes(layouter, &r_le_bytes)?;
 
-        // Verify the ECDSA signature: lhs.x =?= r, where
-        // lhs := (msg_hash * s^-1) * G + (r * s^-1) * PK
+        // lhs.x = r, for lhs = (msg_hash * s^-1) * G + (r * s^-1) * PK.
         let r_over_s = secp256k1_scalar.div(layouter, &r_as_scalar, &s)?;
         let m_over_s = secp256k1_scalar.div(layouter, &msg_hash, &s)?;
 
@@ -198,17 +193,9 @@ impl FullCredential {
         secp256k1_base.assert_equal(layouter, &lhs_x, &r_as_base)
     }
 
-    /// Verifies that a JSON field appears in the credential and extracts its
-    /// value using
-    /// [`check_bytes`](midnight_circuits::parsing::ScannerChip::check_bytes).
-    ///
-    /// Given a field name (e.g., `b"birthDate"`) and value length, this
-    /// function builds the full prefix `"<field_name>":"` internally, then:
-    /// 1. Finds the field in the decoded credential (off-circuit).
-    /// 2. Assigns the prefix as fixed constants and the value as witness bytes.
-    /// 3. Uses `check_bytes` to verify the full snippet (prefix + value +
-    ///    closing `"`) is a substring of the credential.
-    /// 4. Returns the extracted value bytes.
+    /// Returns the value, of `value_len` bytes, of the string field
+    /// `field_name` of the JSON `cred`, after checking that the snippet
+    /// `"<field_name>":"<value>"` appears in it.
     fn get_property(
         std_lib: &ZkStdLib,
         layouter: &mut impl Layouter<F>,
@@ -217,9 +204,9 @@ impl FullCredential {
         value_len: usize,
     ) -> Result<Vec<AssignedByte<F>>, Error> {
         let field_prefix: Vec<u8> = [b"\"".as_slice(), field_name, b"\":\""].concat();
-        let snippet_len = field_prefix.len() + value_len + 1; // +1 for closing quote.
+        let snippet_len = field_prefix.len() + value_len + 1;
 
-        // Off-circuit: find the snippet position and extract the value.
+        // The position of the snippet is found off-circuit and given as a hint.
         let seq: Value<Vec<u8>> = Value::from_iter(cred.iter().map(|b| b.value()));
         let (value_raw, idx_val): (Value<Vec<u8>>, Value<F>) = seq
             .map(|d| {
@@ -235,18 +222,12 @@ impl FullCredential {
             })
             .unzip();
 
-        // Assign prefix as fixed constants.
         let prefix_bytes: Vec<AssignedByte<F>> =
             std_lib.assign_many_fixed(layouter, &field_prefix)?;
-
-        // Assign value from witness.
         let value_bytes: Vec<AssignedByte<F>> =
             std_lib.assign_many(layouter, value_raw.transpose_vec(value_len).as_slice())?;
-
-        // Assign closing quote as fixed.
         let closing_quote: AssignedByte<F> = std_lib.assign_fixed(layouter, b'"')?;
 
-        // Build full snippet: prefix || value || closing quote.
         let snippet_bytes: Vec<AssignedByte<F>> = prefix_bytes
             .into_iter()
             .chain(value_bytes.iter().cloned())
@@ -277,101 +258,101 @@ impl FullCredential {
         Ok(())
     }
 
+    /// Asserts that `date`, formatted as `YYYY-MM-DD`, is before `limit`,
+    /// given as the integer `YYYYMMDD`.
     fn assert_date_before(
         std_lib: &ZkStdLib,
         layouter: &mut impl Layouter<F>,
         date: &[AssignedByte<F>],
-        limit_date: Date,
+        limit: u64,
     ) -> Result<(), Error> {
         let format = (DateFormat::YYYYMMDD, Separator::Sep('-'));
         let date = std_lib.parser().date_to_int(layouter, date, format, None)?;
-        std_lib.assert_lower_than_fixed(layouter, &date, &limit_date.into())
+        std_lib.assert_lower_than_fixed(layouter, &date, &limit.into())
     }
 }
 
-struct Date {
-    day: u8,
-    month: u8,
-    year: u16,
-}
-
-impl From<Date> for BigUint {
-    fn from(value: Date) -> Self {
-        (value.year as u64 * 10_000 + value.month as u64 * 100 + value.day as u64).into()
-    }
-}
-
-// Returns the index of a subsequence inside a larger sequence, if it is
-// present. This function is made generic so it works over native types and
-// values.
-fn find_subsequence<T>(seq: &[T], subseq: &[T]) -> Option<usize>
-where
-    for<'a> &'a [T]: PartialEq,
-{
+/// The index of the first occurrence of `subseq` in `seq`.
+fn find_subsequence(seq: &[u8], subseq: &[u8]) -> Option<usize> {
     seq.windows(subseq.len()).position(|window| window == subseq)
 }
 
-fn main() {
-    const K: u32 = 17;
-    let credential_blob = read_credential::<4096>(CRED_PATH).expect("Path to credential file.");
+/// Splits a JWT `header.body.signature` into the signed payload
+/// `header.body` and the signature.
+fn split_blob(blob: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut parts = blob.split(|c| *c == b'.');
 
-    let relation = FullCredential;
-    let srs = srs_for_test(&relation, Some(K));
+    let header = parts.next().unwrap();
+    let body = parts.next().unwrap();
+    let signature = parts.next().unwrap();
+    assert!(parts.next().is_none());
 
-    let start = |msg: &str| -> Instant {
-        print!("{msg}");
-        let _ = std::io::stdout().flush();
-        Instant::now()
-    };
-
-    let setup = start("Setting up the vk/pk");
-    let vk = midnight_zk_stdlib::setup_vk::<_, midnight_zk_stdlib::KZG>(&srs, &relation);
-    let pk = midnight_zk_stdlib::setup_pk(&relation, &vk);
-    println!("... done\n{:?}", setup.elapsed());
-
-    // Build the instance and witness to be proven.
-    let wit = start("Computing instance and witnesses");
-    let instance = PublicKey::from_base64(PUB_KEY).expect("Base64 encoded PK");
-    let witness = FullCredential::witness_from_blob(credential_blob.as_slice());
-    let holder_sk = K256Scalar::from_bytes_be(&HOLDER_SK_BYTES).expect("Valid scalar");
-    let witness = (witness.0, witness.1, holder_sk);
-    println!("... done ({:?})", wit.elapsed());
-
-    let p = start("Proof generation");
-    let proof = midnight_zk_stdlib::prove::<FullCredential, blake2b_simd::State, _>(
-        &srs, &pk, &relation, &instance, witness, OsRng,
-    )
-    .expect("Proof generation should not fail.");
-    println!("... done\n{:?}", p.elapsed());
-
-    let v = start("Proof verification");
-    assert!(
-        midnight_zk_stdlib::verify::<FullCredential, blake2b_simd::State, _>(
-            &srs.verifier_params(),
-            &vk,
-            &instance,
-            None,
-            &proof
-        )
-        .is_ok()
-    );
-    println!("... done\n{:?}", v.elapsed())
+    ([header, b".", body].concat(), signature.to_vec())
 }
 
-impl FullCredential {
-    // Creates an witness from:
-    // 1. A JWT encoded credential.
-    // 2. The corresponding base64 encoded ECDSA public key.
-    fn witness_from_blob(blob: &[u8]) -> (Payload, ECDSASig) {
-        let (payload, signature_bytes) = split_blob(blob);
+fn build() -> RelationCase<FullCredential> {
+    let issuer_pk = PublicKey::from_base64(PUB_KEY).expect("a Base64 public key");
 
-        assert!(verify_credential_sig(PUB_KEY, &payload, &signature_bytes));
+    let jwt = CREDENTIAL.strip_suffix(b"\n").expect("a final line feed");
+    let (payload, signature) = split_blob(jwt);
+    let signature = ECDSASig::from_base64(&signature).expect("a Base64 signature");
 
-        let signature = ECDSASig::from_base64(&signature_bytes).expect("Base64 encoded signature.");
+    let payload_hash: [u8; 32] = sha2::Sha256::digest(&payload).into();
+    let payload_hash = K256Scalar::from_bytes_be(&payload_hash).expect("a scalar of secp256k1");
+    assert!(Ecdsa::verify(&issuer_pk, &payload_hash, &signature));
 
-        (
-            payload.try_into().expect("Payload of length {PAYLOAD_LEN}"),
-            signature,
-        )
+    let payload: Payload = payload.try_into().expect("a payload of PAYLOAD_LEN bytes");
+    let holder_sk = K256Scalar::from_bytes_be(&HOLDER_SK_BYTES).expect("a scalar of secp256k1");
+
+    RelationCase {
+        relation: FullCredential,
+        instance: issuer_pk,
+        witness: (payload, signature, holder_sk),
+        k: None,
+    }
+}
+
+/// The workloads defined in this module.
+pub fn workloads() -> Vec<Box<dyn Workload>> {
+    vec![relation_workload("jwt", build)]
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::workload::Pcs;
+
+    /// Proves and verifies every workload under `pcs`, and checks that
+    /// building it again gives the same circuit.
+    fn check(pcs: Pcs) {
+        for workload in super::workloads() {
+            let name = workload.name();
+            assert!(
+                workload.supported_pcs().contains(&pcs),
+                "{name} under {pcs}"
+            );
+            let mut prepared = workload.setup(pcs);
+            let proof = prepared.prove();
+            assert!(prepared.verify(&proof), "{name} under {pcs}");
+            assert_eq!(
+                prepared.vk_hash(),
+                workload.setup(pcs).vk_hash(),
+                "{name} under {pcs}"
+            );
+        }
+    }
+
+    #[test]
+    fn kzg() {
+        check(Pcs::Kzg);
+    }
+
+    #[test]
+    fn only_small_fflonk_chunks_fit_the_srs() {
+        for workload in super::workloads() {
+            assert_eq!(
+                workload.supported_pcs(),
+                [Pcs::Kzg, Pcs::FflonkT2, Pcs::FflonkT4]
+            );
+        }
     }
 }

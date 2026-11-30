@@ -1,12 +1,18 @@
-//! Examples on how to perform sha256 operations using midnight_lib.
-//!
-//! In this example we show how to build a circuit for proving the knowledge of
-//! a SHA256 preimage. Concretely, given public input x, we will argue that we
-//! know w ∈ {0,1}^192 such that x = SHA-256(w).
+// This file is part of MIDNIGHT-ZK.
+// Copyright (C) Midnight Foundation
+// SPDX-License-Identifier: Apache-2.0
+// Licensed under the Apache License, Version 2.0 (the "License");
+// You may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-#[cfg(feature = "heap_profiling")]
-#[global_allocator]
-static ALLOC: dhat::Alloc = dhat::Alloc;
+//! The `sha_preimage` workload: knowledge of a 24-byte preimage of a public
+//! SHA-256 digest.
 
 use midnight_circuits::{
     instructions::{AssignmentInstructions, PublicInputInstructions},
@@ -16,20 +22,23 @@ use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
 };
-use midnight_zk_stdlib::{Relation, ZkStdLib, ZkStdLibArch, utils::plonk_api::srs_for_test};
-use rand::{Rng, SeedableRng, rngs::OsRng};
+use midnight_zk_stdlib::{Relation, ZkStdLib, ZkStdLibArch};
+use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use sha2::Digest;
 
+use crate::workload::{RelationCase, Workload, relation_workload};
+
 type F = midnight_curves::Fq;
 
+/// Knowledge of a preimage of a public SHA-256 digest.
 #[derive(Clone, Default)]
 pub struct ShaPreImageCircuit;
 
 impl Relation for ShaPreImageCircuit {
     type Instance = [u8; 32];
 
-    type Witness = [u8; 24]; // 192 = 24 * 8
+    type Witness = [u8; 24];
 
     type Error = Error;
 
@@ -66,31 +75,54 @@ impl Relation for ShaPreImageCircuit {
     }
 }
 
-fn main() {
-    const K: u32 = 13;
-    let relation = ShaPreImageCircuit;
-    let srs = srs_for_test(&relation, Some(K));
-    let vk = midnight_zk_stdlib::setup_vk::<_, midnight_zk_stdlib::KZG>(&srs, &relation);
-    let pk = midnight_zk_stdlib::setup_pk(&relation, &vk);
-
-    // Sample a random preimage as the witness.
-    let mut rng = ChaCha8Rng::from_entropy();
+fn build() -> RelationCase<ShaPreImageCircuit> {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x5a2);
     let witness: [u8; 24] = core::array::from_fn(|_| rng.r#gen());
-    let instance = sha2::Sha256::digest(witness).into();
+    RelationCase {
+        relation: ShaPreImageCircuit,
+        instance: sha2::Sha256::digest(witness).into(),
+        witness,
+        k: None,
+    }
+}
 
-    let proof = midnight_zk_stdlib::prove::<ShaPreImageCircuit, blake2b_simd::State, _>(
-        &srs, &pk, &relation, &instance, witness, OsRng,
-    )
-    .expect("Proof generation should not fail");
+/// The workloads defined in this module.
+pub fn workloads() -> Vec<Box<dyn Workload>> {
+    vec![relation_workload("sha_preimage", build)]
+}
 
-    assert!(
-        midnight_zk_stdlib::verify::<ShaPreImageCircuit, blake2b_simd::State, _>(
-            &srs.verifier_params(),
-            &vk,
-            &instance,
-            None,
-            &proof
-        )
-        .is_ok()
-    )
+#[cfg(test)]
+mod tests {
+    use crate::workload::Pcs;
+
+    /// Proves and verifies every workload under `pcs`, and checks that
+    /// building it again gives the same circuit.
+    fn check(pcs: Pcs) {
+        for workload in super::workloads() {
+            let name = workload.name();
+            assert!(
+                workload.supported_pcs().contains(&pcs),
+                "{name} under {pcs}"
+            );
+            let mut prepared = workload.setup(pcs);
+            let proof = prepared.prove();
+            assert!(prepared.verify(&proof), "{name} under {pcs}");
+            assert_eq!(
+                prepared.vk_hash(),
+                workload.setup(pcs).vk_hash(),
+                "{name} under {pcs}"
+            );
+        }
+    }
+
+    #[test]
+    fn kzg() {
+        check(Pcs::Kzg);
+    }
+
+    #[test]
+    fn fflonk() {
+        check(Pcs::FflonkT4);
+        check(Pcs::FflonkT16);
+    }
 }

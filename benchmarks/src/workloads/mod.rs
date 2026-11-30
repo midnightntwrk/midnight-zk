@@ -15,9 +15,24 @@
 
 use crate::workload::Workload;
 
+pub mod ecdsa;
+pub mod jwt;
+pub mod poseidon;
+pub mod schnorr;
+pub mod sha_preimage;
 pub mod zswap_output;
 
 /// All workloads, in reporting order.
 pub fn registry() -> Vec<Box<dyn Workload>> {
-    [zswap_output::workloads()].into_iter().flatten().collect()
+    [
+        zswap_output::workloads(),
+        poseidon::workloads(),
+        sha_preimage::workloads(),
+        ecdsa::workloads(),
+        schnorr::workloads(),
+        jwt::workloads(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
