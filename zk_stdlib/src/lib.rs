@@ -841,8 +841,9 @@ impl ZkStdLib {
     /// # });
     /// ```
     ///
-    /// Setting `n > (F::NUM_BITS - 1) / 2` will result in a compile-time
-    /// error.
+    /// # Panics
+    ///
+    /// If `n > F::NUM_BITS - 2` (`MAX_BOUND_IN_BITS` of the native gadget).
     pub fn lower_than(
         &self,
         layouter: &mut impl Layouter<F>,
