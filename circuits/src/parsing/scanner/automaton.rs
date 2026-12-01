@@ -182,7 +182,10 @@ impl RawAutomaton {
         let mut outputs = FxHashSet::default();
         for (position, byte_range) in word.iter().enumerate() {
             for byte in byte_range {
-                if (byte.char as usize) < alphabet_size {
+                // Duplicate letters would make the automaton non-deterministic.
+                if (byte.char as usize) < alphabet_size
+                    && !transitions[position].contains(&(*byte, position + 1))
+                {
                     outputs.insert(byte.output);
                     transitions[position].push((*byte, position + 1));
                 }
@@ -212,7 +215,7 @@ impl RawAutomaton {
             transitions: Vec::from_iter([(0..alphabet_size)
                 .map(|b| ((b as u8).into(), 0))
                 .collect::<Vec<_>>()]),
-            outputs: FxHashSet::default(),
+            outputs: FxHashSet::from_iter([0]),
         }
     }
 
@@ -1282,6 +1285,20 @@ pub(super) mod tests {
             }
         });
         println!(">> Test nb {index} is finished!\n==========");
+    }
+
+    #[test]
+    fn any_and_duplicate_bytes_test() {
+        automaton_one_test(
+            0,
+            3,
+            &Regex::any(),
+            &[(&[], &[]), (&[1, 2], &[0; 2])],
+            &[],
+            false,
+        );
+        let regex = Regex::byte_from([1, 1]);
+        automaton_one_test(1, 3, &regex, &[(&[1], &[0])], &[&[], &[1, 1], &[2]], false);
     }
 
     #[test]
