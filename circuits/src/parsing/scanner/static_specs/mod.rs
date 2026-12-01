@@ -168,8 +168,9 @@ pub enum StdLibParser {
     /// note that checksum fields are not mentioned, as they get no output and
     /// are not verified by the parser.
     ///  - Passport type (2 bytes; uppercase) -> 1
-    ///  - Issuing country code (3 bytes; uppercase) -> 2
-    ///    + **Note**: this code is ISO 3166-1 alpha-3 compliant.
+    ///  - Issuing country code (3 bytes; uppercase, padded with `<`) -> 2
+    ///    + **Note**: this code is ISO 3166-1 alpha-3 compliant, or an ICAO
+    ///      code such as `D<<`.
     ///  - name field (up to 39 bytes; uppercase and spaces) -> 3 (surname) and
     ///    4 (given names, if any)
     ///    + **Note 1**: mononyms, i.e., people having no given names, are
@@ -182,8 +183,8 @@ pub enum StdLibParser {
     ///    + **Note 3**: The `<` characters (separator or padding) are not
     ///      output by this parser. This is to avoid an output ambiguity when
     ///      reading the first padding element after the given names.
-    ///  - Passport number (9 bytes; uppercase and digits) -> 5
-    ///  - Nationality (3 bytes; uppercase) -> 6
+    ///  - Passport number (9 bytes; uppercase, digits, and `<`) -> 5
+    ///  - Nationality (3 bytes; uppercase, padded with `<`) -> 6
     ///  - Date of birth (6 bytes; YYMMDD) -> 7
     ///  - Sex (1 byte; `M` Male, `F` Female, or `<` Other) -> 8
     ///  - Date of expiry (6 bytes; YYMMDD) -> 9
