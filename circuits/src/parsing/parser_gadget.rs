@@ -11,7 +11,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::min, marker::PhantomData};
+use std::{
+    cmp::{max, min},
+    marker::PhantomData,
+};
 
 use midnight_proofs::{circuit::Layouter, plonk::Error};
 use num_bigint::BigUint;
@@ -131,7 +134,7 @@ where
             layouter,
             idx,
             nb_bytes_per_chunk.into(),
-            Some((1u64 << 18).into()),
+            Some(max(n - len, nb_bytes_per_chunk).into()),
         )?;
 
         // Add 1 because the index of interest could be between 2 chunks, even if
