@@ -38,7 +38,7 @@ use crate::{
         base64::{Base64VarInstructions, Base64Vec},
     },
     types::{AssignedByte, AssignedVector, InnerValue},
-    utils::ComposableChip,
+    utils::{ComposableChip, util::fe_to_u64},
     vec::vector_gadget::VectorGadget,
 };
 
@@ -140,27 +140,9 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
         layouter: &mut impl Layouter<F>,
         value: Value<Vec<u8>>,
     ) -> Result<Base64Vec<F, M, A>, Error> {
-        let ng = &self.native_gadget;
-
-        let vec =
-            self.vector_gadget
-                .assign_with_filler(layouter, value.clone(), Some(ALT_PAD as u8))?;
-
-        //  A base64 string length must be multiple of 4.
-        let q = {
-            let q = value.map(|v| {
-                assert_eq!(v.len() % 4, 0);
-                F::from(v.len() as u64 / 4)
-            });
-            ng.assign_lower_than_fixed(layouter, q, &((M / 4 + 1) as u128).into())?
-        };
-
-        let check = ng.linear_combination(
-            layouter,
-            &[(F::from(4u64), q), (-F::ONE, vec.len().clone())],
-            F::ZERO,
-        )?;
-        ng.assert_zero(layouter, &check)?;
+        value.assert_if_known(|v| v.len() % 4 == 0);
+        let vec = self.vector_gadget.assign_with_filler(layouter, value, Some(ALT_PAD as u8))?;
+        self.assert_len_multiple_of_4::<M>(layouter, vec.len())?;
 
         Ok(Base64Vec(vec))
     }
@@ -173,6 +155,7 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
         let ng = &self.native_gadget;
         let vg = &self.vector_gadget;
         let filler = ng.assign_fixed(layouter, ALT_PAD as u8)?;
+        self.assert_len_multiple_of_4::<M>(layouter, vec.len())?;
         let (flags, _limits) = vg.padding_flag(layouter, vec)?;
         let result = vec
             .buffer()
@@ -240,6 +223,23 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
 }
 
 impl<F: CircuitField> Base64Chip<F> {
+    /// Asserts that `len` (at most `M`) is a multiple of 4.
+    fn assert_len_multiple_of_4<const M: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        len: &AssignedNative<F>,
+    ) -> Result<(), Error> {
+        let ng = &self.native_gadget;
+        let q = len.value().map(|l| F::from(fe_to_u64(*l) / 4));
+        let q = ng.assign_lower_than_fixed(layouter, q, &((M / 4 + 1) as u128).into())?;
+        let check = ng.linear_combination(
+            layouter,
+            &[(F::from(4u64), q), (-F::ONE, len.clone())],
+            F::ZERO,
+        )?;
+        ng.assert_zero(layouter, &check)
+    }
+
     /// Converts a Base64URL encoded strig into a Base64 sstring.
     /// It does so by substituting '-' for '+' and '_' for '/',
     /// leaving the rest of characters unchanged.
