@@ -30,8 +30,12 @@ pub trait Base64Instructions<F: CircuitField> {
     /// If `padded` is selected, the input length must be a multiple of 4.
     ///
     /// The length of the output is always 3/4 of the padded input's length.
-    /// In order to reach this length, the output will be completed with one or
-    /// two ASCII_ZERO chars if necessary.
+    /// In order to reach this length, the output is completed with one or two
+    /// bytes if necessary. They are zero for canonical inputs, but
+    /// non-canonical ones (nonzero trailing bits before the padding) are
+    /// accepted and those bits end up in the completion bytes: e.g. `"QR=="`
+    /// decodes to `[0x41, 0x10, 0x00]`, while `"QQ=="` decodes to
+    /// `[0x41, 0x00, 0x00]`.
     ///
     /// # Panics
     ///
@@ -48,8 +52,12 @@ pub trait Base64Instructions<F: CircuitField> {
     /// If `padded` is selected, the input length must be a multiple of 4.
     ///
     /// The length of the output is always 3/4 of the padded input's length.
-    /// In order to reach this length, the output will be completed with one or
-    /// two ASCII_ZERO chars if necessary.
+    /// In order to reach this length, the output is completed with one or two
+    /// bytes if necessary. They are zero for canonical inputs, but
+    /// non-canonical ones (nonzero trailing bits before the padding) are
+    /// accepted and those bits end up in the completion bytes: e.g. `"QR=="`
+    /// decodes to `[0x41, 0x10, 0x00]`, while `"QQ=="` decodes to
+    /// `[0x41, 0x00, 0x00]`.
     ///
     /// # Panics
     ///
