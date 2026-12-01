@@ -605,6 +605,13 @@ impl RawAutomaton {
         // forward order would miss some transitions when some initial states
         // happen to be final as well.
         for automaton in automata.iter().rev() {
+            // `{ε}` is neutral for concatenation, and the branch below would turn it into
+            // the empty language.
+            if automaton.nothing_after_final()
+                && automaton.final_states.contains(&automaton.initial_state)
+            {
+                continue;
+            }
             let nb_states = concat_automaton.transitions.len();
             let (mut transitions, _) = RawAutomaton::filter_map_transitions(
                 &automaton.transitions,
@@ -1243,6 +1250,24 @@ pub(super) mod tests {
             }
         });
         println!(">> Test nb {index} is finished!\n==========");
+    }
+
+    #[test]
+    fn concat_epsilon_test() {
+        let zero: Regex = 0.into();
+        let one: Regex = 1.into();
+        let two: Regex = 2.into();
+        // Intersection of `0*` and `1*`, i.e. `{ε}`.
+        let epsilon = zero.list().and(one.clone().list());
+        let regex = Regex::cat([one, epsilon, two]);
+        automaton_one_test(
+            0,
+            3,
+            &regex,
+            &[(&[1, 2], &[0; 2])],
+            &[&[], &[1], &[2]],
+            false,
+        );
     }
 
     #[test]
