@@ -65,6 +65,10 @@ where
     /// # Unsatisfiable Circuit
     ///
     /// If `idx` is not in the range `[0, |sequence| - len]`.
+    ///
+    /// # Panics
+    ///
+    /// If `len > |sequence|`.
     fn get_subsequence(
         &self,
         layouter: &mut impl Layouter<F>,
@@ -74,6 +78,7 @@ where
     ) -> Result<Vec<AssignedNative<F>>, Error> {
         let native = &self.native_gadget;
         let n = sequence.len();
+        assert!(len <= n, "get_subsequence: len ({len}) > |sequence| ({n})");
         native.assert_lower_than_fixed(layouter, idx, &BigUint::from(n - len + 1))?;
 
         let default = self.native_gadget.assign_fixed(layouter, F::default())?;
@@ -100,6 +105,10 @@ where
     /// # Unsatisfiable Circuit
     ///
     /// If `idx` is not in the range `[0, |sequence| - len]`.
+    ///
+    /// # Panics
+    ///
+    /// If `len > |sequence|`.
     pub fn fetch_bytes(
         &self,
         layouter: &mut impl Layouter<F>,
@@ -109,6 +118,7 @@ where
     ) -> Result<Vec<AssignedByte<F>>, Error> {
         let native = &self.native_gadget;
         let n = sequence.len();
+        assert!(len <= n, "fetch_bytes: len ({len}) > |sequence| ({n})");
         native.assert_lower_than_fixed(layouter, idx, &BigUint::from(n - len + 1))?;
 
         // We will aggregate the bytes while they fit in a single native value.
