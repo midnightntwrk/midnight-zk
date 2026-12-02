@@ -209,8 +209,9 @@ where
         let is_20xx: AssignedBit<F> = native.assign(layouter, is_20xx_val)?;
         let is_20xx_native: AssignedNative<F> = is_20xx.into();
 
-        // Constrain: yy - century_base + is_20xx * 100 ∈ [0, 128).
-        // This enforces the correct relationship between is_20xx, yy, and N.
+        // Constrain: yy - century_base + is_20xx * 100 ∈ [0, 100).
+        // This enforces the correct relationship between is_20xx, yy, and N, and
+        // makes is_20xx unique.
         let check = native.linear_combination(
             layouter,
             &[
@@ -220,7 +221,7 @@ where
             ],
             F::ZERO,
         )?;
-        native.assert_lower_than_fixed(layouter, &check, &BigUint::from(128u64))?;
+        native.assert_lower_than_fixed(layouter, &check, &BigUint::from(100u64))?;
 
         // Result: (1900 + YY + is_20xx * 100) * 10_000 + MMDD
         native.linear_combination(

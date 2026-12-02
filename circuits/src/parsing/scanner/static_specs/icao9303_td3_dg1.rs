@@ -25,9 +25,14 @@ pub(super) fn spec_icao9303_td3_dg1() -> Regex {
     let name_block = |output: usize| -> Regex {
         Regex::uppercase_letter().non_empty_list().output(&|_| Some(output))
     };
-    // One uppercase letter or a digit, with output `output`.
-    let alphanum = |output: usize| -> Regex {
-        Regex::byte_from((b'A'..=b'Z').chain(b'0'..=b'9')).output(&|_| Some(output))
+    // A 3-letter state code, where shorter codes are padded with `<` (e.g.
+    // `D<<`), with output `output`.
+    let state = |output: usize| -> Regex {
+        Regex::cat([
+            Regex::uppercase_letter(),
+            Regex::byte_from((b'A'..=b'Z').chain(std::iter::once(b'<'))).repeat(2),
+        ])
+        .output(&|_| Some(output))
     };
     // A date with the given output, in YYMMDD format.
     let date = |output: usize| -> Regex { Regex::digit().output(&|_| Some(output)).repeat(6) };
@@ -42,7 +47,7 @@ pub(super) fn spec_icao9303_td3_dg1() -> Regex {
     // The separators `<` get no output.
     let line1_prefix = Regex::cat([
         passport_type,
-        Regex::uppercase_letter().output(&|_| Some(2)).repeat(3),
+        state(2),
         name_block(3).separated_non_empty_list("<".into()),
     ]);
     // Given names in the first line of the DG1, prefixed with the separator. The
@@ -59,16 +64,18 @@ pub(super) fn spec_icao9303_td3_dg1() -> Regex {
 
     // The second line of the DG1. All fields are length constrained.
     let line2 = Regex::cat([
-        alphanum(5).repeat(9),
-        Regex::digit(), // No-output checksum.
-        Regex::uppercase_letter().output(&|_| Some(6)).repeat(3),
+        any.clone().repeat(9).output(&|_| Some(5)), // Padded with `<`.
+        Regex::digit(),                             // No-output checksum.
+        state(6),
         date(7),
         Regex::digit(), // No-output checksum.
         Regex::byte_from(*b"<MF").output(&|_| Some(8)),
         date(9),
         Regex::digit(), // No-output checksum.
         any.repeat(14).output(&|_| Some(10)),
-        Regex::digit().repeat(2), // No-output checksum.
+        // No-output checksums (the first one is `<` when the optional data is empty).
+        Regex::byte_from((b'0'..=b'9').chain(std::iter::once(b'<'))),
+        Regex::digit(),
     ]);
 
     // Concatenating the two lines, without a newline character.
@@ -140,6 +147,21 @@ pub(super) fn test_dg1(spec_library: &rustc_hash::FxHashMap<StdLibParser, (Regex
                 (7, b"990101"),
                 (8, b"<"),
                 (9, b"300101"),
+                (10, b"<<<<<<<<<<<<<<"),
+            ],
+        ),
+        (
+            accepted_raw[5],
+            &[
+                (1, b"P<"),
+                (2, b"D<<"),
+                (3, b"MUSTERMANN"),
+                (4, b"ERIKA"),
+                (5, b"C01X006<<"),
+                (6, b"D<<"),
+                (7, b"640812"),
+                (8, b"F"),
+                (9, b"270228"),
                 (10, b"<<<<<<<<<<<<<<"),
             ],
         ),

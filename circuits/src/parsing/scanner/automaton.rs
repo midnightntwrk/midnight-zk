@@ -182,7 +182,10 @@ impl RawAutomaton {
         let mut outputs = FxHashSet::default();
         for (position, byte_range) in word.iter().enumerate() {
             for byte in byte_range {
-                if (byte.char as usize) < alphabet_size {
+                // Duplicate letters would make the automaton non-deterministic.
+                if (byte.char as usize) < alphabet_size
+                    && !transitions[position].contains(&(*byte, position + 1))
+                {
                     outputs.insert(byte.output);
                     transitions[position].push((*byte, position + 1));
                 }
@@ -212,7 +215,7 @@ impl RawAutomaton {
             transitions: Vec::from_iter([(0..alphabet_size)
                 .map(|b| ((b as u8).into(), 0))
                 .collect::<Vec<_>>()]),
-            outputs: FxHashSet::default(),
+            outputs: FxHashSet::from_iter([0]),
         }
     }
 
@@ -605,6 +608,13 @@ impl RawAutomaton {
         // forward order would miss some transitions when some initial states
         // happen to be final as well.
         for automaton in automata.iter().rev() {
+            // `{ε}` is neutral for concatenation, and the branch below would turn it into
+            // the empty language.
+            if automaton.nothing_after_final()
+                && automaton.final_states.contains(&automaton.initial_state)
+            {
+                continue;
+            }
             let nb_states = concat_automaton.transitions.len();
             let (mut transitions, _) = RawAutomaton::filter_map_transitions(
                 &automaton.transitions,
@@ -1070,6 +1080,38 @@ impl RawAutomaton {
             .expect("(bug) witness_reachability has been called on an unreachable state {state}")
     }
 
+    /// Renumbers the reachable states in breadth-first order from the initial
+    /// state, following letters in increasing order. Unlike hash iteration
+    /// orders, this numbering does not depend on the platform.
+    fn canonical(self) -> Self {
+        let mut order = vec![self.initial_state];
+        let mut renaming = vec![None; self.transitions.len()];
+        renaming[self.initial_state] = Some(0);
+        let mut i = 0;
+        while i < order.len() {
+            let mut succ = self.transitions[order[i]].clone();
+            succ.sort_unstable_by_key(|(letter, _)| (letter.char, letter.output));
+            for (_, target) in succ {
+                if renaming[target].is_none() {
+                    renaming[target] = Some(order.len());
+                    order.push(target);
+                }
+            }
+            i += 1;
+        }
+        let transitions = (order.iter())
+            .map(|&s| {
+                self.transitions[s].iter().map(|(l, t)| (*l, renaming[*t].unwrap())).collect()
+            })
+            .collect();
+        Self {
+            initial_state: 0,
+            final_states: self.final_states.iter().filter_map(|&s| renaming[s]).collect(),
+            transitions,
+            ..self
+        }
+    }
+
     /// Conversion into a minimal deterministic automaton.
     pub(super) fn normalise(self) -> Automaton {
         let alphabet_size = (self.transitions.iter())
@@ -1078,7 +1120,7 @@ impl RawAutomaton {
             })
             .max()
             .unwrap_or(0);
-        let base = self.determinise(false, alphabet_size).minimise(alphabet_size);
+        let base = self.determinise(false, alphabet_size).minimise(alphabet_size).canonical();
 
         let mut transitions =
             FxHashMap::with_capacity_and_hasher(base.transitions.len(), FxBuildHasher);
@@ -1243,6 +1285,38 @@ pub(super) mod tests {
             }
         });
         println!(">> Test nb {index} is finished!\n==========");
+    }
+
+    #[test]
+    fn any_and_duplicate_bytes_test() {
+        automaton_one_test(
+            0,
+            3,
+            &Regex::any(),
+            &[(&[], &[]), (&[1, 2], &[0; 2])],
+            &[],
+            false,
+        );
+        let regex = Regex::byte_from([1, 1]);
+        automaton_one_test(1, 3, &regex, &[(&[1], &[0])], &[&[], &[1, 1], &[2]], false);
+    }
+
+    #[test]
+    fn concat_epsilon_test() {
+        let zero: Regex = 0.into();
+        let one: Regex = 1.into();
+        let two: Regex = 2.into();
+        // Intersection of `0*` and `1*`, i.e. `{ε}`.
+        let epsilon = zero.list().and(one.clone().list());
+        let regex = Regex::cat([one, epsilon, two]);
+        automaton_one_test(
+            0,
+            3,
+            &regex,
+            &[(&[1, 2], &[0; 2])],
+            &[&[], &[1], &[2]],
+            false,
+        );
     }
 
     #[test]

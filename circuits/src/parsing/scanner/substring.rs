@@ -259,28 +259,6 @@ where
         self.check_subsequence(layouter, &sequence, idx, &sub)
     }
 
-    /// More permissive version of [`Self::check_bytes`] that allows both
-    /// `sequence` and `sub` to include the value 256. This function
-    /// range-checks all of their cells by 257 to enable that.
-    ///
-    /// Less resilient, and slightly less efficient than [`Self::check_bytes`],
-    /// but permits to encode more complex tests on bytes by using 256 as
-    /// separator arbitrarily. E.g., the positions at which `sub` may start may
-    /// be restricted by putting 256 blockers in `sequence`, and at the
-    /// beginning and the end of `sub`.
-    pub fn check_bytes_ext(
-        &self,
-        layouter: &mut impl Layouter<F>,
-        sequence: &[AssignedNative<F>],
-        idx: &AssignedNative<F>,
-        sub: &[AssignedNative<F>],
-    ) -> Result<(), Error> {
-        for x in sequence.iter().chain(sub) {
-            self.native_gadget.assert_lower_than_fixed(layouter, x, &257u16.into())?;
-        }
-        self.check_subsequence(layouter, sequence, idx, sub)
-    }
-
     /// Asserts that two byte slices of fixed length are element-wise equal.
     /// Proceeds by iterating and asserting equality over cells.
     pub fn assert_equal_fixlen(
