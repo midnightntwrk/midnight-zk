@@ -1077,6 +1077,38 @@ impl RawAutomaton {
             .expect("(bug) witness_reachability has been called on an unreachable state {state}")
     }
 
+    /// Renumbers the reachable states in breadth-first order from the initial
+    /// state, following letters in increasing order. Unlike hash iteration
+    /// orders, this numbering does not depend on the platform.
+    fn canonical(self) -> Self {
+        let mut order = vec![self.initial_state];
+        let mut renaming = vec![None; self.transitions.len()];
+        renaming[self.initial_state] = Some(0);
+        let mut i = 0;
+        while i < order.len() {
+            let mut succ = self.transitions[order[i]].clone();
+            succ.sort_unstable_by_key(|(letter, _)| (letter.char, letter.output));
+            for (_, target) in succ {
+                if renaming[target].is_none() {
+                    renaming[target] = Some(order.len());
+                    order.push(target);
+                }
+            }
+            i += 1;
+        }
+        let transitions = (order.iter())
+            .map(|&s| {
+                self.transitions[s].iter().map(|(l, t)| (*l, renaming[*t].unwrap())).collect()
+            })
+            .collect();
+        Self {
+            initial_state: 0,
+            final_states: self.final_states.iter().filter_map(|&s| renaming[s]).collect(),
+            transitions,
+            ..self
+        }
+    }
+
     /// Conversion into a minimal deterministic automaton.
     pub(super) fn normalise(self) -> Automaton {
         let alphabet_size = (self.transitions.iter())
@@ -1085,7 +1117,7 @@ impl RawAutomaton {
             })
             .max()
             .unwrap_or(0);
-        let base = self.determinise(false, alphabet_size).minimise(alphabet_size);
+        let base = self.determinise(false, alphabet_size).minimise(alphabet_size).canonical();
 
         let mut transitions =
             FxHashMap::with_capacity_and_hasher(base.transitions.len(), FxBuildHasher);
