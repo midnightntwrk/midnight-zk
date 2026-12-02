@@ -289,6 +289,10 @@ pub struct ScannerConfig {
 }
 
 /// Chip for scanning: automaton parsing and substring verification.
+///
+/// Substring checks are only emitted by `ComposableChip::load`, so a circuit
+/// using this chip must call it at the end of synthesis (`ZkStdLib` does).
+/// Otherwise, the substring checks are silently dropped.
 #[derive(Clone, Debug)]
 pub struct ScannerChip<F>
 where
