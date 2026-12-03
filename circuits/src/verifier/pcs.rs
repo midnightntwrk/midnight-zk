@@ -17,6 +17,7 @@
 
 use std::fmt::Debug;
 
+use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -43,7 +44,7 @@ use crate::{
 /// `PCS` is the scheme checking the query, so that a PCS can query an inner
 /// one, as fflonk does with KZG.
 #[derive(Clone, Debug)]
-pub struct VerifierQuery<'a, F: CircuitField, PCS: InCircuitPCS<F>> {
+pub struct VerifierQuery<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
     pub(crate) point: AssignedNative<F>,
     pub(crate) commitment: &'a PCS::AssignedCommitment,
     pub(crate) label: PolynomialLabel,
@@ -53,7 +54,7 @@ pub struct VerifierQuery<'a, F: CircuitField, PCS: InCircuitPCS<F>> {
     pub(crate) root_of: Option<(AssignedNative<F>, usize)>,
 }
 
-impl<'a, F: CircuitField, PCS: InCircuitPCS<F>> VerifierQuery<'a, F, PCS> {
+impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierQuery<'a, F, PCS> {
     pub fn new(
         point: &AssignedNative<F>,
         commitment: &'a PCS::AssignedCommitment,
@@ -107,7 +108,7 @@ pub trait CommitmentBases<C> {
 ///
 /// Analog of [`midnight_proofs::poly::commitment::PolynomialCommitmentScheme`]
 /// for the in-circuit verifier.
-pub trait InCircuitPCS<F: CircuitField>:
+pub trait InCircuitPCS<F: CircuitField + WithExtension<Ext = F>>:
     PolynomialCommitmentScheme<F> + Sized + Clone + Debug
 {
     /// The chip this scheme operates on its commitments with.

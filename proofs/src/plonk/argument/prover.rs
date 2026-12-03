@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
 };
@@ -72,7 +73,7 @@ impl<F: PrimeField, B: PolynomialRepresentation> Committed<F, B> {
     }
 }
 
-impl<F: PrimeField, B: PolynomialRepresentation> Committed<F, B> {
+impl<F: WithExtension, B: PolynomialRepresentation> Committed<F, B> {
     /// Commits to the polynomials of `polys_map` in the representation given by
     /// `encode`. The group keeps them as given.
     pub fn commit<PCS, T, E>(
@@ -110,7 +111,7 @@ pub(crate) struct KeyGroup<F: PrimeField> {
     vk_repr: F,
 }
 
-impl<F: PrimeField> KeyGroup<F> {
+impl<F: WithExtension> KeyGroup<F> {
     /// The group of `polys_map`, whose commitment is held by the verifying key
     /// of `transcript_repr` `vk_repr`.
     pub(crate) fn new(
@@ -141,12 +142,12 @@ impl<F: PrimeField> KeyGroup<F> {
     }
 }
 
-pub(crate) struct Evaluated<'a, F: PrimeField> {
+pub(crate) struct Evaluated<'a, F: WithExtension> {
     committed: &'a Committed<F, Coeff>,
-    pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
+    pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>>,
 }
 
-impl<F: PrimeField> Committed<F, Coeff> {
+impl<F: WithExtension> Committed<F, Coeff> {
     /// Evaluates every polynomial of the group at each of its evaluation
     /// points and writes the evaluations to the proof, in the labels' `Ord`
     /// order.
@@ -155,21 +156,21 @@ impl<F: PrimeField> Committed<F, Coeff> {
     pub(crate) fn evaluate<T>(
         &self,
         cs: &ConstraintSystem<F>,
-        x_rotations: &BTreeMap<Rotation, F>,
+        x_rotations: &BTreeMap<Rotation, F::Ext>,
         transcript: &mut T,
     ) -> Result<Evaluated<'_, F>, Error>
     where
-        F: Hashable<T::Hash> + PrimeField,
+        F::Ext: Hashable<T::Hash>,
         T: Transcript,
     {
-        let evaluate = |poly: &Polynomial<F, Coeff>, x: F| -> Evaluation<F> {
+        let evaluate = |poly: &Polynomial<F, Coeff>, x: F::Ext| -> Evaluation<F::Ext> {
             Evaluation {
                 point: x,
                 eval: eval_polynomial(poly, x),
             }
         };
 
-        let evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>> = self
+        let evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>> = self
             .labels
             .iter()
             .zip(self.polys.iter())
@@ -195,10 +196,10 @@ impl<F: PrimeField> Committed<F, Coeff> {
     }
 }
 
-impl<F: PrimeField> Evaluated<'_, F> {
+impl<F: WithExtension> Evaluated<'_, F> {
     /// Adds the evaluation `eval` at `point` of the group's polynomial `label`,
     /// one the verifier derives rather than reads from the proof.
-    pub(crate) fn insert(&mut self, label: PolynomialLabel, point: F, eval: F) {
+    pub(crate) fn insert(&mut self, label: PolynomialLabel, point: F::Ext, eval: F::Ext) {
         self.evals_map.insert(label, vec![Evaluation { point, eval }]);
     }
 

@@ -6,6 +6,7 @@ use std::{
 };
 
 use ff::{Field, PrimeField};
+use midnight_curves::ff_ext::WithExtension;
 use rand_core::{CryptoRng, OsRng, RngCore};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
@@ -52,7 +53,7 @@ pub fn commit_to_instances<F, PCS>(
     column: usize,
 ) -> PCS::Commitment
 where
-    F: Ord + PrimeField,
+    F: Ord + WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
 {
     let mut poly = domain.empty_lagrange();
@@ -331,11 +332,11 @@ where
         ..
     } = trace;
 
-    let x: F = PCS::squeeze_evaluation_point(transcript);
+    let x: F::Ext = PCS::squeeze_evaluation_point(transcript);
     let domain = pk.vk.get_domain();
     let cs = pk.vk.cs();
 
-    let x_rotations: BTreeMap<Rotation, F> = argument::rotations(cs)
+    let x_rotations: BTreeMap<Rotation, F::Ext> = argument::rotations(cs)
         .into_iter()
         .map(|rotation| (rotation, domain.rotate_omega(x, rotation)))
         .collect();
@@ -492,7 +493,7 @@ pub(super) fn parse_advices<F, PCS, ConcreteCircuit>(
     rng: &mut (impl RngCore + CryptoRng),
 ) -> Result<Vec<Polynomial<F, LagrangeCoeff>>, Error>
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
@@ -552,7 +553,7 @@ where
     Ok(advice_polys)
 }
 
-pub(super) fn compute_nu_poly<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
     trace: &ProverTrace<'_, F>,
 ) -> Polynomial<F, ExtendedLagrangeCoeff> {
@@ -622,7 +623,7 @@ pub(crate) fn compute_h_poly<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<argument::prover::Committed<F, Coeff>, Error>
 where
-    F: PrimeField + Hashable<T::Hash>,
+    F: WithExtension + Hashable<T::Hash>,
     PCS: PolynomialCommitmentScheme<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: Transcript,
@@ -693,11 +694,12 @@ pub(super) fn write_instance_evals_to_transcript<F, PCS, T>(
     pk: &ProvingKey<F, PCS>,
     nb_committed_instances: usize,
     instance_polys: &[Polynomial<F, Coeff>],
-    x_rotations: &BTreeMap<Rotation, F>,
+    x_rotations: &BTreeMap<Rotation, F::Ext>,
     transcript: &mut T,
-) -> Result<Vec<F>, Error>
+) -> Result<Vec<F::Ext>, Error>
 where
-    F: PrimeField + Hashable<T::Hash>,
+    F: WithExtension,
+    F::Ext: Hashable<T::Hash>,
     PCS: PolynomialCommitmentScheme<F>,
     T: Transcript,
 {
@@ -706,7 +708,7 @@ where
     // Batch-evaluate all polynomials with outer parallelism and sequential
     // Horner per task, avoiding the per-call rayon::scope overhead of the
     // internally-parallel eval_polynomial.
-    let instance_evals: Vec<F> = meta
+    let instance_evals: Vec<F::Ext> = meta
         .instance_queries
         .par_iter()
         .map(|&(column, at)| eval_polynomial_seq(&instance_polys[column.index()], x_rotations[&at]))
@@ -723,7 +725,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute_queries<'a, F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+pub(super) fn compute_queries<'a, F: WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     pk: &'a ProvingKey<F, PCS>,
     instance_labels: &'a [[PolynomialLabel; 1]],
     instance_polys: &'a [Polynomial<F, Coeff>],
@@ -731,7 +733,7 @@ pub(super) fn compute_queries<'a, F: PrimeField, PCS: PolynomialCommitmentScheme
     phase1_evals: &'a argument::prover::Evaluated<'a, F>,
     phase2_evals: &'a argument::prover::Evaluated<'a, F>,
     quotient_evals: &'a argument::prover::Evaluated<'a, F>,
-    x_rotations: &'a BTreeMap<Rotation, F>,
+    x_rotations: &'a BTreeMap<Rotation, F::Ext>,
 ) -> Vec<ProverQuery<'a, F>> {
     // The multi-open scales the first commitment by 1, which is best spent on
     // one read from the proof: the phase-0 commitments are known in advance and

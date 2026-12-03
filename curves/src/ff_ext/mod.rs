@@ -4,12 +4,12 @@ pub mod inverse;
 pub mod jacobi;
 
 use ff::{Field, PrimeField};
-use group::ScalarMulOwned;
+use group::{ScalarMul, ScalarMulOwned};
 use subtle::{Choice, ConstantTimeEq};
 
 /// A finite extension of the field `F`, of degree [`DEGREE`](Self::DEGREE),
 /// with a fixed basis `e_0 = 1, e_1, ..., e_{DEGREE-1}` over `F`.
-pub trait ExtensionField<F: Field>: Field + From<F> + ScalarMulOwned<F> {
+pub trait ExtensionField<F: Field>: Field + From<F> + ScalarMul<F> + ScalarMulOwned<F> {
     /// The degree of the extension.
     const DEGREE: usize;
 

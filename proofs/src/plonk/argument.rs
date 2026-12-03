@@ -16,7 +16,7 @@ pub(crate) struct Evaluation<F> {
     eval: F,
 }
 
-impl<F: PrimeField> Evaluation<F> {
+impl<F: Copy> Evaluation<F> {
     pub fn eval(&self) -> F {
         self.eval
     }
@@ -44,11 +44,11 @@ pub(crate) fn rotations<F: PrimeField>(cs: &ConstraintSystem<F>) -> BTreeSet<Rot
 /// that a single implementation serves the whole group, with no trait to
 /// dispatch on: `PolynomialLabel` is defined outside the arguments and already
 /// names their specifics, so the label alone decides.
-pub(crate) fn eval_points<F: PrimeField>(
+pub(crate) fn eval_points<F: PrimeField, E: Copy>(
     cs: &ConstraintSystem<F>,
     label: &PolynomialLabel,
-    x_rotations: &BTreeMap<Rotation, F>,
-) -> Vec<F> {
+    x_rotations: &BTreeMap<Rotation, E>,
+) -> Vec<E> {
     let at = |rotation: Rotation| x_rotations[&rotation];
     match label {
         PolynomialLabel::Fixed(i) => cs

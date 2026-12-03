@@ -485,11 +485,11 @@ where
     } = trace;
 
     // PCS-aware squeeze (see plonk/prover.rs).
-    let x: F = PCS::squeeze_evaluation_point(transcript);
+    let x: F::Ext = PCS::squeeze_evaluation_point(transcript);
 
     let domain = pk.vk.get_domain();
     let cs = pk.vk.cs();
-    let x_rotations: BTreeMap<Rotation, F> = argument::rotations(cs)
+    let x_rotations: BTreeMap<Rotation, F::Ext> = argument::rotations(cs)
         .into_iter()
         .map(|rotation| (rotation, domain.rotate_omega(x, rotation)))
         .collect();

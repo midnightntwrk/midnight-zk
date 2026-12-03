@@ -6,7 +6,7 @@ use std::{
     io::{self, Read},
 };
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::{
     poly::{
@@ -17,8 +17,9 @@ use crate::{
     utils::helpers::{ProcessedSerdeObject, SerdeFormat},
 };
 
-/// Public interface for a Polynomial Commitment Scheme (PCS)
-pub trait PolynomialCommitmentScheme<F: PrimeField>: Clone + Debug {
+/// Public interface for a Polynomial Commitment Scheme (PCS) for polynomials
+/// over `F`, opened at points of `F::Ext`.
+pub trait PolynomialCommitmentScheme<F: WithExtension>: Clone + Debug {
     /// Parameters needed to generate a proof in the PCS
     type Parameters: Send + Sync;
 
@@ -136,9 +137,9 @@ pub trait PolynomialCommitmentScheme<F: PrimeField>: Clone + Debug {
     /// `t`-th power in the field.
     ///
     /// The protocol must squeeze evaluation points through this method.
-    fn squeeze_evaluation_point<T>(transcript: &mut T) -> F
+    fn squeeze_evaluation_point<T>(transcript: &mut T) -> F::Ext
     where
-        F: Sampleable<T::Hash>,
+        F::Ext: Sampleable<T::Hash>,
         T: Transcript,
     {
         transcript.squeeze_challenge()
@@ -184,7 +185,7 @@ pub trait PolynomialCommitmentScheme<F: PrimeField>: Clone + Debug {
 
 /// A [`PolynomialCommitmentScheme`] that commits to polynomials interleaved
 /// in chunks of up to `2^LOG2_T_MAX` polynomials.
-pub trait InterleavedCommit<F: PrimeField, const LOG2_T_MAX: u32>:
+pub trait InterleavedCommit<F: WithExtension, const LOG2_T_MAX: u32>:
     PolynomialCommitmentScheme<F>
 {
     /// The parameters for committing interleaved: the parameters of the

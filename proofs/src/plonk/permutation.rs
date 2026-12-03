@@ -1,5 +1,7 @@
 //! Implementation of permutation argument.
 
+use midnight_curves::ff_ext::WithExtension;
+
 use super::circuit::{Any, Column};
 use crate::poly::{ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 
@@ -8,7 +10,7 @@ pub(crate) mod prover;
 
 use std::collections::BTreeMap;
 
-use ff::PrimeField;
+use ff::{Field, PrimeField};
 pub use keygen::Assembly;
 
 use crate::{
@@ -122,21 +124,21 @@ pub(crate) struct Sigmas<F: PrimeField> {
 /// every set but the last, at `omega^last * x` as well; see
 /// [`eval_points`](crate::plonk::argument::eval_points).
 #[allow(clippy::too_many_arguments)]
-pub(in crate::plonk) fn expressions<F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+pub(in crate::plonk) fn expressions<F: WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     vk: &plonk::VerifyingKey<F, PCS>,
     p: &Argument,
-    phase0_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-    phase2_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-    advice_evals: &[F],
-    fixed_evals: &[F],
-    instance_evals: &[F],
-    l_0: F,
-    l_last: F,
-    l_blind: F,
-    beta: F,
-    gamma: F,
-    x: F,
-) -> impl Iterator<Item = F> {
+    phase0_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+    phase2_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+    advice_evals: &[F::Ext],
+    fixed_evals: &[F::Ext],
+    instance_evals: &[F::Ext],
+    l_0: F::Ext,
+    l_last: F::Ext,
+    l_blind: F::Ext,
+    beta: F::Ext,
+    gamma: F::Ext,
+    x: F::Ext,
+) -> impl Iterator<Item = F::Ext> {
     let chunk_len = vk.cs_degree - 2;
     let num_sets = p.num_sets(vk.cs_degree);
 
@@ -144,7 +146,7 @@ pub(in crate::plonk) fn expressions<F: PrimeField, PCS: PolynomialCommitmentSche
         return vec![].into_iter();
     }
 
-    let permutation_evals: Vec<F> = (0..p.columns.len())
+    let permutation_evals: Vec<F::Ext> = (0..p.columns.len())
         .map(|i| phase0_evals[&PolynomialLabel::PermutationFixed(i)][0].eval())
         .collect();
 
@@ -165,7 +167,7 @@ pub(in crate::plonk) fn expressions<F: PrimeField, PCS: PolynomialCommitmentSche
 
     // Enforce only for the first set.
     // l_0(X) * (1 - z_0(X)) = 0
-    identities.push(l_0 * (F::ONE - z_eval(0)));
+    identities.push(l_0 * (F::Ext::ONE - z_eval(0)));
 
     // Enforce only for the last set.
     // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
@@ -194,14 +196,14 @@ pub(in crate::plonk) fn expressions<F: PrimeField, PCS: PolynomialCommitmentSche
         }
 
         let mut right = z_eval(chunk_index);
-        let mut current_delta = (beta * &x)
-            * &(<F as PrimeField>::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]));
+        let mut current_delta =
+            (beta * x) * F::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]);
         for eval in columns.iter().map(column_eval) {
-            right *= &(eval + &current_delta + &gamma);
-            current_delta *= &F::DELTA;
+            right *= eval + current_delta + gamma;
+            current_delta *= F::DELTA;
         }
 
-        identities.push((left - &right) * (F::ONE - &(l_last + &l_blind)));
+        identities.push((left - right) * (F::Ext::ONE - (l_last + l_blind)));
     }
 
     identities.into_iter()

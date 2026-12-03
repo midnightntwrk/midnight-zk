@@ -137,7 +137,8 @@ use std::{
     fmt::{self, Debug},
 };
 
-use ff::{Field, PrimeField};
+use ff::Field;
+use midnight_curves::ff_ext::WithExtension;
 
 use super::circuit::Expression;
 use crate::{
@@ -381,7 +382,7 @@ impl<F: Field> ChunkedArgument<F> {
     }
 }
 
-impl<F: PrimeField> ChunkedArgument<F> {
+impl<F: WithExtension> ChunkedArgument<F> {
     #[allow(clippy::too_many_arguments)]
     /// Computes the constraint expressions.
     ///
@@ -402,26 +403,26 @@ impl<F: PrimeField> ChunkedArgument<F> {
     pub(in crate::plonk) fn expressions<'a>(
         &'a self,
         argument_index: usize,
-        phase1_evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-        phase2_evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-        l_0: F,
-        l_last: F,
-        l_blind: F,
-        theta: F,
-        beta: F,
-        advice_evals: &[F],
-        fixed_evals: &[F],
-        instance_evals: &[F],
-    ) -> impl Iterator<Item = F> + 'a {
+        phase1_evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+        phase2_evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+        l_0: F::Ext,
+        l_last: F::Ext,
+        l_blind: F::Ext,
+        theta: F::Ext,
+        beta: F::Ext,
+        advice_evals: &[F::Ext],
+        fixed_evals: &[F::Ext],
+        instance_evals: &[F::Ext],
+    ) -> impl Iterator<Item = F::Ext> + 'a {
         use crate::plonk::circuit::Expression;
 
-        let active_rows = F::ONE - (l_last + l_blind);
+        let active_rows = F::Ext::ONE - (l_last + l_blind);
         let evaluate_expressions = |expressions: &[Expression<F>]| {
             expressions
                 .iter()
                 .map(|expression| {
                     expression.evaluate(
-                        &|scalar| scalar,
+                        &F::Ext::from,
                         &|_| panic!("virtual selectors are removed during optimization"),
                         &|query| fixed_evals[query.index.unwrap()],
                         &|query| advice_evals[query.index.unwrap()],
@@ -437,7 +438,7 @@ impl<F: PrimeField> ChunkedArgument<F> {
         let compress_expressions = |expressions: &[Expression<F>]| {
             evaluate_expressions(expressions)
                 .iter()
-                .fold(F::ZERO, |acc, eval| acc * theta + eval)
+                .fold(F::Ext::ZERO, |acc, eval| acc * theta + eval)
         };
 
         let compressed_table = compress_expressions(&self.table_expressions);
@@ -455,8 +456,8 @@ impl<F: PrimeField> ChunkedArgument<F> {
 
         let boundary = (l_0 + l_last) * accumulator_eval;
 
-        let mut sum_helpers = F::ZERO;
-        let helper_constraints: Vec<F> = self
+        let mut sum_helpers = F::Ext::ZERO;
+        let helper_constraints: Vec<F::Ext> = self
             .input_expression_chunks()
             .iter()
             .enumerate()
@@ -466,7 +467,7 @@ impl<F: PrimeField> ChunkedArgument<F> {
                     .unwrap()[0]
                     .eval();
 
-                let compressed_inputs_with_beta: Vec<F> =
+                let compressed_inputs_with_beta: Vec<F::Ext> =
                     chunk.iter().map(|input| compress_expressions(input) + beta).collect();
 
                 // Helper constraint: h(x) · ∏ⱼ(fⱼ(x) + β) = Σⱼ ∏_{k≠j}(fₖ(x) + β)
@@ -476,7 +477,7 @@ impl<F: PrimeField> ChunkedArgument<F> {
                 // Σⱼ ∏_{k≠j} over them.
                 let (product, sum) = compressed_inputs_with_beta
                     .iter()
-                    .fold((F::ONE, F::ZERO), |(product, sum), f| {
+                    .fold((F::Ext::ONE, F::Ext::ZERO), |(product, sum), f| {
                         (product * f, sum * f + product)
                     });
 

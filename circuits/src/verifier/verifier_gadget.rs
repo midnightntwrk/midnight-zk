@@ -17,6 +17,7 @@
 //! column. (This is the norm throughout our whole codebase anyway.)
 use std::{collections::BTreeMap, fmt::Debug, iter, marker::PhantomData};
 
+use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Chip, Layouter, Value},
     plonk::{ConstraintSystem, Error, QUOTIENT_LIMB_BLINDERS},
@@ -53,13 +54,15 @@ pub use unbound_vk::{UnboundVk, vk_hash};
 /// A gadget for in-circuit verification of proofs committed with `PCS`.
 #[derive(Clone, Debug)]
 #[doc(hidden)] // A bug in rustc prevents us from documenting the verifier gadget.
-pub struct VerifierGadget<F: CircuitField, PCS: InCircuitPCS<F>> {
+pub struct VerifierGadget<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
     commitment_chip: PCS::CommitmentChip,
     scalar_chip: ScalarChip<F>,
     _pcs: PhantomData<PCS>,
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> Chip<F> for VerifierGadget<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Chip<F>
+    for VerifierGadget<F, PCS>
+{
     type Config = ();
     type Loaded = ();
 
@@ -72,7 +75,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> Chip<F> for VerifierGadget<F, PCS> {
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Creates a new verifier gadget from its underlying components.
     pub fn new(commitment_chip: &PCS::CommitmentChip, scalar_chip: &ScalarChip<F>) -> Self {
         Self {
@@ -83,8 +86,8 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, AssignedVk<F, PCS>>
-    for VerifierGadget<F, PCS>
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>
+    PublicInputInstructions<F, AssignedVk<F, PCS>> for VerifierGadget<F, PCS>
 {
     fn as_public_input(
         &self,
@@ -111,7 +114,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, AssignedV
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Assigns a verifying key as a public input: its `transcript_repr` and its
     /// evaluation domain (`k` and `omega`) are assigned in-circuit, the rest is
     /// taken off-circuit from `cs`. Since `cs` suffices to lay out the circuit,
@@ -216,7 +219,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Given a transcript initialised with a plonk proof (see
     /// [InCircuitTranscript::init_with_proof]), this function parses the proof
     /// to extract the verifying trace.

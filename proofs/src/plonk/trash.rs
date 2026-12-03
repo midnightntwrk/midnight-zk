@@ -1,6 +1,7 @@
 use std::{cmp::max, collections::BTreeMap, fmt::Debug};
 
-use ff::{Field, PrimeField};
+use ff::Field;
+use midnight_curves::ff_ext::WithExtension;
 
 use super::circuit::Expression;
 use crate::{plonk::argument, poly::PolynomialLabel};
@@ -49,37 +50,37 @@ impl<F: Field> Argument<F> {
     }
 }
 
-impl<F: PrimeField> Argument<F> {
+impl<F: WithExtension> Argument<F> {
     pub(crate) fn expressions(
         &self,
-        evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-        trash_challenge: F,
-        advice_evals: &[F],
-        fixed_evals: &[F],
-        instance_evals: &[F],
-    ) -> impl Iterator<Item = F> {
+        evals_map: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+        trash_challenge: F::Ext,
+        advice_evals: &[F::Ext],
+        fixed_evals: &[F::Ext],
+        instance_evals: &[F::Ext],
+    ) -> impl Iterator<Item = F::Ext> {
         let trash_label = PolynomialLabel::Trash(self.argument_index);
         let trash_eval = evals_map.get(&trash_label).unwrap()[0].eval();
 
         let evaluate_expression = |expr: &Expression<F>| {
             expr.evaluate(
-                &|scalar| scalar,
+                &F::Ext::from,
                 &|_| panic!("virtual selectors are removed during optimization"),
                 &|query| fixed_evals[query.index.unwrap()],
                 &|query| advice_evals[query.index.unwrap()],
                 &|query| instance_evals[query.index.unwrap()],
                 &|a| -a,
-                &|a, b| a + &b,
-                &|a, b| a * &b,
-                &|a, scalar| a * &scalar,
+                &|a, b| a + b,
+                &|a, b| a * b,
+                &|a, scalar| a * scalar,
             )
         };
 
         let compressed_expressions = (self.constraint_expressions.iter())
             .map(evaluate_expression)
-            .fold(F::ZERO, |acc, eval| acc * &trash_challenge + &eval);
+            .fold(F::Ext::ZERO, |acc, eval| acc * trash_challenge + eval);
 
         let q = evaluate_expression(self.selector());
-        vec![compressed_expressions - (F::ONE - q) * trash_eval].into_iter()
+        vec![compressed_expressions - (F::Ext::ONE - q) * trash_eval].into_iter()
     }
 }

@@ -5,7 +5,10 @@ use std::marker::PhantomData;
 
 use ff::{PrimeField, WithSmallOrderMulGroup};
 use group::ff::{BatchInvert, Field};
-use midnight_curves::fft::{best_fft_with_twiddles, compute_twiddles, fft_coeff_to_extended};
+use midnight_curves::{
+    ff_ext::ExtensionField,
+    fft::{best_fft_with_twiddles, compute_twiddles, fft_coeff_to_extended},
+};
 
 use super::{Coeff, ExtendedLagrangeCoeff, LagrangeCoeff, Polynomial, Rotation};
 use crate::utils::{arithmetic::parallelize, rational::Rational};
@@ -462,12 +465,12 @@ impl<F: PrimeField> EvaluationDomain<F> {
 
     /// Multiplies a value by some power of $\omega$, essentially rotating over
     /// the domain.
-    pub fn rotate_omega(&self, value: F, rotation: Rotation) -> F {
+    pub fn rotate_omega<E: ExtensionField<F>>(&self, value: E, rotation: Rotation) -> E {
         let mut point = value;
         if rotation.0 >= 0 {
-            point *= &self.get_omega().pow_vartime([rotation.0 as u64]);
+            point *= self.get_omega().pow_vartime([rotation.0 as u64]);
         } else {
-            point *= &self.get_omega_inv().pow_vartime([(rotation.0 as i64).unsigned_abs()]);
+            point *= self.get_omega_inv().pow_vartime([(rotation.0 as i64).unsigned_abs()]);
         }
         point
     }
@@ -500,25 +503,25 @@ impl<F: PrimeField> EvaluationDomain<F> {
     ///     $$\frac{1}{\prod_{j=0,j \neq 0}^{n - 1} (\omega^i - \omega^j)}
     ///       = \frac{1}{\prod_{j=0,j \neq i}^{n - 1} (\omega^i - \omega^j)}$$
     /// which is the barycentric weight of $\omega^i$.
-    pub fn l_i_range<I: IntoIterator<Item = i32> + Clone>(
+    pub fn l_i_range<E: ExtensionField<F>, I: IntoIterator<Item = i32> + Clone>(
         &self,
-        x: F,
-        xn: F,
+        x: E,
+        xn: E,
         rotations: I,
-    ) -> Vec<F> {
+    ) -> Vec<E> {
         let mut results;
         {
             let rotations = rotations.clone().into_iter();
             results = Vec::with_capacity(rotations.size_hint().1.unwrap_or(0));
             for rotation in rotations {
                 let rotation = Rotation(rotation);
-                let result = x - self.rotate_omega(F::ONE, rotation);
+                let result = x - E::from(self.rotate_omega(F::ONE, rotation));
                 results.push(result);
             }
             results.iter_mut().batch_invert();
         }
 
-        let common = (xn - F::ONE) * self.barycentric_weight;
+        let common = (xn - E::ONE) * self.barycentric_weight;
         for (rotation, result) in rotations.into_iter().zip(results.iter_mut()) {
             let rotation = Rotation(rotation);
             *result = self.rotate_omega(*result * common, rotation);

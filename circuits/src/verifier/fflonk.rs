@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
+use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -47,7 +48,7 @@ use crate::{
 /// In circuit implementation of Fflonk.
 impl<F, PCS, const LOG2_T_MAX: u32> InCircuitPCS<F> for Fflonk<PCS, LOG2_T_MAX>
 where
-    F: CircuitField,
+    F: CircuitField + WithExtension<Ext = F>,
     PCS: InCircuitPCS<F> + InterleavedCommit<F, LOG2_T_MAX>,
 {
     type CommitmentChip = PCS::CommitmentChip;

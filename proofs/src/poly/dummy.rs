@@ -14,7 +14,7 @@ use std::{
     io::{self, Read},
 };
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::{
     poly::{
@@ -41,7 +41,7 @@ impl Guard<()> for DummyGuard {
     }
 }
 
-impl<F: PrimeField> PolynomialCommitmentScheme<F> for DummyPCS {
+impl<F: WithExtension> PolynomialCommitmentScheme<F> for DummyPCS {
     type Parameters = u32;
     type VerifierParameters = ();
     type Commitment = DummyCommitment;

@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use assert_matches::assert_matches;
 use blake2b_simd::State;
 use ff::WithSmallOrderMulGroup;
-use midnight_curves::serde::SerdeObject;
+use midnight_curves::{ff_ext::WithExtension, serde::SerdeObject};
 use midnight_proofs::{
     circuit::{Cell, Layouter, SimpleFloorPlanner, Value},
     dev::MockProver,
@@ -438,7 +438,7 @@ fn plonk_api() {
 
     fn keygen<F, Scheme>(params: &mut Scheme::Parameters) -> ProvingKey<F, Scheme>
     where
-        F: HashToField + WithSmallOrderMulGroup<3> + Ord,
+        F: HashToField + WithSmallOrderMulGroup<3> + WithExtension + Ord,
         Scheme: PolynomialCommitmentScheme<F>,
     {
         let (_, _, lookup_table) = common!(F);

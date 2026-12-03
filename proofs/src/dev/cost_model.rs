@@ -11,6 +11,7 @@ use std::{
 };
 
 use ff::{Field, PrimeField};
+use midnight_curves::ff_ext::WithExtension;
 use serde::Deserialize;
 use serde_derive::Serialize;
 
@@ -300,7 +301,7 @@ pub fn circuit_model_with<F: Ord + Field + PrimeField>(
 /// Given a Plonk circuit, this function returns a [CircuitModel].
 ///
 /// Commitment and scalar field sizes (in bytes) are both derived from `PCS`.
-pub fn circuit_model<F: Ord + Field + PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+pub fn circuit_model<F: Ord + WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     circuit: &impl Circuit<F>,
     nb_committed_instances: usize,
 ) -> CircuitModel {

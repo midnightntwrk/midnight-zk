@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use ff::{Field, PrimeField, WithSmallOrderMulGroup};
+use midnight_curves::ff_ext::WithExtension;
 
 use super::{
     Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
@@ -210,7 +211,7 @@ pub fn keygen_vk<F, PCS, ConcreteCircuit>(
     circuit: &ConcreteCircuit,
 ) -> Result<VerifyingKey<F, PCS>, Error>
 where
-    F: WithSmallOrderMulGroup<3> + HashToField + Ord,
+    F: WithSmallOrderMulGroup<3> + WithExtension + HashToField + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
@@ -231,7 +232,7 @@ pub fn keygen_vk_with_k<F, PCS, ConcreteCircuit>(
     k: u32,
 ) -> Result<VerifyingKey<F, PCS>, Error>
 where
-    F: WithSmallOrderMulGroup<3> + HashToField + Ord,
+    F: WithSmallOrderMulGroup<3> + WithExtension + HashToField + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
@@ -288,7 +289,7 @@ pub fn keygen_pk<F, PCS, ConcreteCircuit>(
     circuit: &ConcreteCircuit,
 ) -> Result<ProvingKey<F, PCS>, Error>
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
@@ -352,7 +353,7 @@ pub(crate) fn compute_lagrange_polys<F, PCS>(
     cs: &ConstraintSystem<F>,
 ) -> [Polynomial<F, ExtendedLagrangeCoeff>; 3]
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
 {
     // Compute l_0(X)

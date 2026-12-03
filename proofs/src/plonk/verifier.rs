@@ -3,14 +3,14 @@ use std::{
     iter::{self},
 };
 
-use ff::PrimeField;
+use ff::Field;
+use midnight_curves::ff_ext::WithExtension;
 
 use super::{Error, QUOTIENT_LIMB_BLINDERS, VerifyingKey};
 use crate::{
     plonk::{ProofField, argument, evaluate_identities, traces::VerifierTrace},
     poly::{PolynomialLabel, Rotation, VerifierQuery, commitment::PolynomialCommitmentScheme},
     transcript::{Hashable, Transcript, TranscriptField},
-    utils::arithmetic::compute_inner_product,
 };
 
 /// Given a plonk proof, this function parses it to extract the verifying trace.
@@ -28,7 +28,7 @@ pub fn parse_trace<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<VerifierTrace<F, PCS>, Error>
 where
-    F: TranscriptField<T::Hash> + PrimeField + Ord,
+    F: TranscriptField<T::Hash> + WithExtension + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: Transcript,
@@ -136,13 +136,13 @@ where
 
     // Sample x challenge, which is used to ensure the circuit is
     // satisfied with high probability.
-    let x: F = PCS::squeeze_evaluation_point(transcript);
+    let x: F::Ext = PCS::squeeze_evaluation_point(transcript);
 
     let s = QUOTIENT_LIMB_BLINDERS as u64;
     let splitting_factor = x.pow_vartime([vk.n() - s]);
     let xn = splitting_factor * x.pow_vartime([s]);
 
-    let instance_evals: Vec<F> = {
+    let instance_evals: Vec<F::Ext> = {
         let (min_rotation, max_rotation) =
             vk.cs.instance_queries.iter().fold((0, 0), |(min, max), (_, rotation)| {
                 if rotation.0 < min {
@@ -175,10 +175,8 @@ where
                 } else {
                     let instance = instances[column.index() - nb_committed_instances];
                     let offset = (max_rotation - rotation.0) as usize;
-                    Ok(compute_inner_product(
-                        instance,
-                        &l_i_s[offset..offset + instance.len()],
-                    ))
+                    let l_i_s = &l_i_s[offset..offset + instance.len()];
+                    Ok(l_i_s.iter().zip(instance.iter()).map(|(l, v)| *l * v).sum())
                 }
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -187,7 +185,7 @@ where
     let domain = vk.get_domain();
     let cs = vk.cs();
 
-    let x_rotations: BTreeMap<Rotation, F> = argument::rotations(cs)
+    let x_rotations: BTreeMap<Rotation, F::Ext> = argument::rotations(cs)
         .into_iter()
         .map(|rotation| (rotation, domain.rotate_omega(x, rotation)))
         .collect();
@@ -211,22 +209,22 @@ where
         phase2_evals,
         x,
         xn,
-        beta,
-        gamma,
-        theta,
-        trash_challenge,
-        y,
+        beta.into(),
+        gamma.into(),
+        theta.into(),
+        trash_challenge.into(),
+        y.into(),
     );
 
     // h_0(x) is derived from nu(x) = (x^n - 1) h(x), for
     // h(x) = h_0(x) + x^{n-S} h_1(x) + ..., so that opening h_0 at it checks
     // the identities.
     let higher_limbs = (quotient_evaluated.evals_map.values().skip(1).rev())
-        .fold(F::ZERO, |acc, evals| {
+        .fold(F::Ext::ZERO, |acc, evals| {
             (acc + evals[0].eval()) * splitting_factor
         });
-    let vanishing_inv =
-        Option::<F>::from((xn - F::ONE).invert()).ok_or(Error::ConstraintSystemFailure)?;
+    let vanishing_inv = Option::<F::Ext>::from((xn - F::Ext::ONE).invert())
+        .ok_or(Error::ConstraintSystemFailure)?;
     let h0_eval = nu_eval * vanishing_inv - higher_limbs;
     quotient_evaluated.insert(PolynomialLabel::QuotientPiece(0), x, h0_eval);
 

@@ -6,6 +6,7 @@
 //! [plonk]: https://eprint.iacr.org/2019/953
 
 use blake2b_simd::Params as Blake2bParams;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::{
     plonk::permutation::expressions,
@@ -46,7 +47,7 @@ pub(crate) use absorbed_vk::AbsorbedVk;
 pub use circuit::*;
 pub use error::*;
 pub(crate) use evaluation::Evaluator;
-use ff::{PrimeField, WithSmallOrderMulGroup};
+use ff::{Field, WithSmallOrderMulGroup};
 pub use keygen::*;
 use midnight_curves::serde::SerdeObject;
 pub use prover::*;
@@ -56,23 +57,33 @@ pub use verifier::*;
 use crate::poly::{PolynomialLabel, commitment::PolynomialCommitmentScheme};
 
 /// A field over which proofs are created and verified, with a transcript of
-/// hash `H`.
+/// hash `H`. Its challenges live in its extension `Self::Ext`.
 pub trait ProofField<H: TranscriptHash>:
-    TranscriptField<H> + WithSmallOrderMulGroup<3> + HashToField + Hash + Ord
+    TranscriptField<H>
+    + WithSmallOrderMulGroup<3>
+    + WithExtension<Ext: TranscriptField<H>>
+    + HashToField
+    + Hash
+    + Ord
 {
 }
 
 impl<H, F> ProofField<H> for F
 where
     H: TranscriptHash,
-    F: TranscriptField<H> + WithSmallOrderMulGroup<3> + HashToField + Hash + Ord,
+    F: TranscriptField<H>
+        + WithSmallOrderMulGroup<3>
+        + WithExtension<Ext: TranscriptField<H>>
+        + HashToField
+        + Hash
+        + Ord,
 {
 }
 
 /// This is a verifying key which allows for the verification of proofs for a
 /// particular circuit.
 #[derive(Clone, Debug)]
-pub struct VerifyingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct VerifyingKey<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     domain: EvaluationDomain<F>,
     phase0_commitment: PCS::Commitment,
     cs: ConstraintSystem<F>,
@@ -87,7 +98,7 @@ const VERSION: u8 = 0x03;
 
 impl<F, PCS> VerifyingKey<F, PCS>
 where
-    F: WithSmallOrderMulGroup<3> + HashToField,
+    F: WithSmallOrderMulGroup<3> + WithExtension + HashToField,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Writes a verifying key to a buffer, with its curve elements serialized
@@ -190,7 +201,7 @@ where
 /// A placeholder verifying key: the key of an empty constraint system over the
 /// smallest evaluation domain (`k = 1`, `omega = -1`), with a zero
 /// `transcript_repr`. It does not verify any meaningful circuit.
-impl<F: WithSmallOrderMulGroup<3>, PCS: PolynomialCommitmentScheme<F>> Default
+impl<F: WithSmallOrderMulGroup<3> + WithExtension, PCS: PolynomialCommitmentScheme<F>> Default
     for VerifyingKey<F, PCS>
 {
     fn default() -> Self {
@@ -206,7 +217,7 @@ impl<F: WithSmallOrderMulGroup<3>, PCS: PolynomialCommitmentScheme<F>> Default
     }
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
     /// Returns `n`
     pub fn n(&self) -> u64 {
         self.domain.n
@@ -308,7 +319,7 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
 /// its active contents.
 #[allow(dead_code)]
 #[derive(Debug)]
-pub struct PinnedVerificationKey<'a, F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct PinnedVerificationKey<'a, F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     domain: PinnedEvaluationDomain<'a, F>,
     cs: PinnedConstraintSystem<'a, F>,
     phase0_commitment: &'a PCS::Commitment,
@@ -316,7 +327,7 @@ pub struct PinnedVerificationKey<'a, F: PrimeField, PCS: PolynomialCommitmentSch
 /// This is a proving key which allows for the creation of proofs for a
 /// particular circuit.
 #[derive(Debug)]
-pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct ProvingKey<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     pub(crate) vk: VerifyingKey<F, PCS>,
     /// The FFTs over the domain of `vk`. Not serialized: built from `vk`.
     pub(crate) fft_domain: FftDomain<F>,
@@ -349,7 +360,7 @@ pub struct ProvingKey<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
 /// Panics if `sigmas` does not hold one polynomial per column of the
 /// permutation argument.
 #[allow(clippy::type_complexity)]
-pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
+pub(in crate::plonk) fn build_phase0_polys<F: WithExtension>(
     fft_domain: &FftDomain<F>,
     cs: &ConstraintSystem<F>,
     vk_repr: F,
@@ -398,7 +409,7 @@ pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
 
 impl<F, PCS> ProvingKey<F, PCS>
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Get the underlying [`VerifyingKey`].
@@ -418,7 +429,7 @@ where
 
 impl<F, PCS> ProvingKey<F, PCS>
 where
-    F: WithSmallOrderMulGroup<3> + PrimeField + HashToField + SerdeObject,
+    F: WithSmallOrderMulGroup<3> + WithExtension + HashToField + SerdeObject,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Writes a proving key to a buffer: the verifying key, with its curve
@@ -546,7 +557,7 @@ where
     }
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
     /// Get the underlying [`EvaluationDomain`].
     pub fn get_domain(&self) -> &EvaluationDomain<F> {
         &self.domain
@@ -585,27 +596,27 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_identities<'a, F, PCS>(
     vk: &'a VerifyingKey<F, PCS>,
-    instance_evals: &'a [F],
-    phase0_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-    phase1_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-    phase2_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F>>>,
-    x: F,
-    xn: F,
-    beta: F,
-    gamma: F,
-    theta: F,
-    trash_challenge: F,
-    y: F,
-) -> F
+    instance_evals: &'a [F::Ext],
+    phase0_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+    phase1_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+    phase2_evals: &BTreeMap<PolynomialLabel, Vec<argument::Evaluation<F::Ext>>>,
+    x: F::Ext,
+    xn: F::Ext,
+    beta: F::Ext,
+    gamma: F::Ext,
+    theta: F::Ext,
+    trash_challenge: F::Ext,
+    y: F::Ext,
+) -> F::Ext
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
 {
     // The advice evaluations in the order of `cs.advice_queries`, which is how
     // the identities index them. In the phase1 group, each column's follow the
     // order of its queries.
     let mut next = vec![0; vk.cs.num_advice_columns];
-    let advice_evals: Vec<F> = vk
+    let advice_evals: Vec<F::Ext> = vk
         .cs
         .advice_queries
         .iter()
@@ -620,7 +631,7 @@ where
 
     // Likewise for the fixed evaluations, from the phase-0 group.
     let mut next = vec![0; vk.cs.num_fixed_columns];
-    let fixed_evals: Vec<F> = vk
+    let fixed_evals: Vec<F::Ext> = vk
         .cs
         .fixed_queries
         .iter()
@@ -637,8 +648,9 @@ where
     let l_evals = vk.domain.l_i_range(x, xn, (-((blinding_factors + 1) as i32))..=0);
     assert_eq!(l_evals.len(), 2 + blinding_factors);
     let l_last = l_evals[0];
-    let l_blind: F =
-        l_evals[1..(1 + blinding_factors)].iter().fold(F::ZERO, |acc, eval| acc + eval);
+    let l_blind: F::Ext = l_evals[1..(1 + blinding_factors)]
+        .iter()
+        .fold(F::Ext::ZERO, |acc, eval| acc + eval);
     let l_0 = l_evals[1 + blinding_factors];
     // Evaluate the circuit using the custom gates provided
     vk.cs
@@ -647,15 +659,15 @@ where
         .flat_map(move |gate| {
             gate.polynomials().iter().map(move |poly| {
                 poly.evaluate(
-                    &|scalar| scalar,
+                    &F::Ext::from,
                     &|_| panic!("virtual selectors are removed during optimization"),
                     &|query| fixed_evals[query.index.unwrap()],
                     &|query| advice_evals[query.index.unwrap()],
                     &|query| instance_evals[query.index.unwrap()],
                     &|a| -a,
-                    &|a, b| a + &b,
-                    &|a, b| a * &b,
-                    &|a, scalar| a * &scalar,
+                    &|a, b| a + b,
+                    &|a, b| a * b,
+                    &|a, scalar| a * scalar,
                 )
             })
         })
@@ -707,5 +719,5 @@ where
                 instance_evals,
             )
         }))
-        .fold(F::ZERO, |acc, eval| acc * y + eval)
+        .fold(F::Ext::ZERO, |acc, eval| acc * y + eval)
 }

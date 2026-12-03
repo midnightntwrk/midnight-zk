@@ -1,6 +1,6 @@
 use std::fmt::{self, Debug};
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::poly::{Coeff, Polynomial, commitment::PolynomialCommitmentScheme};
 
@@ -87,24 +87,24 @@ impl fmt::Display for PolynomialLabel {
 /// A query of a polynomial at a point. The polynomial is identified by its
 /// label within the group of polynomials it was committed to together with.
 #[derive(Debug, Clone)]
-pub struct ProverQuery<'com, F: PrimeField> {
+pub struct ProverQuery<'com, F: WithExtension> {
     /// Labels of every polynomial committed to together with the queried one.
     pub(crate) group_labels: &'com [PolynomialLabel],
     /// The polynomials of `group_labels`, in the same order.
     pub(crate) group_polys: &'com [Polynomial<F, Coeff>],
     /// Point at which polynomial is queried
-    pub(crate) point: F,
+    pub(crate) point: F::Ext,
     /// Label identifying which polynomial within the group is queried.
     pub(crate) label: PolynomialLabel,
 }
 
-impl<'com, F: PrimeField> ProverQuery<'com, F> {
+impl<'com, F: WithExtension> ProverQuery<'com, F> {
     /// Create a new prover query on the polynomial labelled `label` of the
     /// group of `group_polys`, labelled `group_labels`.
     pub fn new(
         group_labels: &'com [PolynomialLabel],
         group_polys: &'com [Polynomial<F, Coeff>],
-        point: F,
+        point: F::Ext,
         label: PolynomialLabel,
     ) -> Self {
         ProverQuery {
@@ -129,28 +129,28 @@ impl<'com, F: PrimeField> ProverQuery<'com, F> {
 
 /// A polynomial query at a point.
 #[derive(Debug, Clone)]
-pub struct VerifierQuery<'com, F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct VerifierQuery<'com, F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     /// Point at which polynomial is queried.
-    pub(crate) point: F,
+    pub(crate) point: F::Ext,
     /// Commitment containing the queried polynomial.
     pub(crate) commitment: &'com PCS::Commitment,
     /// Label identifying which polynomial within the commitment is queried.
     pub(crate) label: PolynomialLabel,
     /// Evaluation of polynomial at query point.
-    pub(crate) eval: F,
+    pub(crate) eval: F::Ext,
 }
 
 impl<'com, F, PCS> VerifierQuery<'com, F, PCS>
 where
-    F: PrimeField,
+    F: WithExtension,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Create a new verifier query.
     pub fn new(
-        point: F,
+        point: F::Ext,
         commitment: &'com PCS::Commitment,
         label: PolynomialLabel,
-        eval: F,
+        eval: F::Ext,
     ) -> Self {
         VerifierQuery {
             point,

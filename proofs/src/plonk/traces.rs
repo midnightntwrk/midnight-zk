@@ -1,6 +1,7 @@
 //! Representation of a Trace for a single proof being generated.
 
 use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::{
     plonk::argument,
@@ -26,7 +27,7 @@ pub struct ProverTrace<'a, F: PrimeField> {
 
 /// Verifier's trace of a proof.
 #[derive(Debug)]
-pub struct VerifierTrace<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct VerifierTrace<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     pub(crate) phase0_committed: argument::verifier::Committed<F, PCS>,
     pub(crate) phase1_committed: argument::verifier::Committed<F, PCS>,
     pub(crate) phase2_committed: argument::verifier::Committed<F, PCS>,

@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{ConstraintSystem, Error},
@@ -126,14 +127,14 @@ fn eval_points<F: CircuitField>(
 
 /// A group of polynomials read from the transcript as a single commitment.
 #[derive(Clone, Debug)]
-pub(crate) struct Committed<F: CircuitField, PCS: InCircuitPCS<F>> {
+pub(crate) struct Committed<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
     commitment: AssignedCommitment<F, PCS>,
     polynomial_labels: Vec<PolynomialLabel>,
 }
 
 /// Builds the fixed group of the absorbed verifying key, which binds it to the
 /// transcript as reading a commitment from the proof does.
-pub(crate) fn committed_from_key<F: CircuitField, PCS: InCircuitPCS<F>>(
+pub(crate) fn committed_from_key<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
     vk: &AbsorbedVk<'_, F, PCS>,
 ) -> Committed<F, PCS> {
     Committed {
@@ -150,7 +151,7 @@ pub(crate) fn read_committed<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<Committed<F, PCS>, Error>
 where
-    F: CircuitField,
+    F: CircuitField + WithExtension<Ext = F>,
     PCS: InCircuitPCS<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: InCircuitTranscript<F>,
@@ -169,12 +170,12 @@ where
 /// A [Committed] group whose polynomials have been opened at their evaluation
 /// points.
 #[derive(Clone, Debug)]
-pub(crate) struct Evaluated<F: CircuitField, PCS: InCircuitPCS<F>> {
+pub(crate) struct Evaluated<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
     committed: Committed<F, PCS>,
     pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> Committed<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Committed<F, PCS> {
     /// Reads the evaluation of every polynomial of the group at each of its
     /// evaluation points.
     pub(crate) fn evaluate<T>(
@@ -215,7 +216,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> Committed<F, PCS> {
 
 // "expressions" are implemented in our `expressions/` directory.
 
-impl<'a, F: CircuitField, PCS: InCircuitPCS<F>> Evaluated<F, PCS> {
+impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Evaluated<F, PCS> {
     /// Adds the evaluation `eval` at `point` of the group's polynomial `label`,
     /// one derived rather than read from the proof.
     pub(crate) fn insert(

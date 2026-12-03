@@ -2,7 +2,7 @@
 
 use std::io;
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use super::VerifyingKey;
 use crate::{
@@ -20,11 +20,11 @@ use crate::{
 /// proof. The field is private to this module, so the only way to obtain one is
 /// through [`VerifyingKey::absorb_into`].
 #[derive(Debug)]
-pub(crate) struct AbsorbedVk<'a, F: PrimeField, PCS: PolynomialCommitmentScheme<F>>(
+pub(crate) struct AbsorbedVk<'a, F: WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     &'a VerifyingKey<F, PCS>,
 );
 
-impl<'a, F: PrimeField, PCS: PolynomialCommitmentScheme<F>> AbsorbedVk<'a, F, PCS> {
+impl<'a, F: WithExtension, PCS: PolynomialCommitmentScheme<F>> AbsorbedVk<'a, F, PCS> {
     /// The `transcript_repr` of the absorbed key.
     pub(crate) fn transcript_repr(&self) -> F {
         self.0.transcript_repr
@@ -43,7 +43,7 @@ impl<'a, F: PrimeField, PCS: PolynomialCommitmentScheme<F>> AbsorbedVk<'a, F, PC
     }
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
     /// Absorbs this verifying key into `transcript`, returning the witness that
     /// it was.
     pub(crate) fn absorb_into<T>(&self, transcript: &mut T) -> io::Result<AbsorbedVk<'_, F, PCS>>

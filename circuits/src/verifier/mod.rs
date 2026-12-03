@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use group::Group;
-use midnight_curves::pairing::MultiMillerLoop;
+use midnight_curves::{ff_ext::WithExtension, pairing::MultiMillerLoop};
 use midnight_proofs::{
     circuit::Value,
     plonk,
@@ -93,7 +93,7 @@ struct AssignedEvaluationDomain<F: CircuitField> {
 /// [VerifierGadget::bind_vk_to_hash] this is enforced by the hash constraint;
 /// for the other entry points it is the caller's responsibility.
 #[derive(Clone, Debug)]
-pub struct AssignedVk<F: CircuitField, PCS: InCircuitPCS<F>> {
+pub struct AssignedVk<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
     domain: AssignedEvaluationDomain<F>,
     phase0_commitment: AssignedCommitment<F, PCS>,
     cs: ConstraintSystem<F>,
@@ -101,7 +101,9 @@ pub struct AssignedVk<F: CircuitField, PCS: InCircuitPCS<F>> {
     transcript_repr: AssignedNative<F>,
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> InnerValue for AssignedVk<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> InnerValue
+    for AssignedVk<F, PCS>
+{
     type Element = VerifyingKey<F, PCS>;
 
     fn value(&self) -> Value<VerifyingKey<F, PCS>> {
@@ -112,7 +114,9 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> InnerValue for AssignedVk<F, PCS> {
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> Instantiable<F> for AssignedVk<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Instantiable<F>
+    for AssignedVk<F, PCS>
+{
     fn as_public_input(vk: &VerifyingKey<F, PCS>) -> Vec<F> {
         let domain = vk.get_domain();
         [
@@ -131,7 +135,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> Instantiable<F> for AssignedVk<F, PC
     }
 }
 
-impl<F: CircuitField, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
+impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
     /// The assigned `transcript_repr` of this verifying key.
     pub fn transcript_repr(&self) -> &AssignedNative<F> {
         &self.transcript_repr
@@ -160,7 +164,7 @@ impl<F: CircuitField, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
 /// Pass this map to [`Accumulator::check`] or [`Msm::eval`].
 pub fn fixed_bases<E, PCS>(vk: &plonk::VerifyingKey<E::Fr, PCS>) -> BTreeMap<PolynomialLabel, E::G1>
 where
-    E: MultiMillerLoop,
+    E: MultiMillerLoop<Fr: WithExtension>,
     PCS: PolynomialCommitmentScheme<E::Fr, Commitment: CommitmentBases<E::G1>>,
 {
     let mut fixed_bases: BTreeMap<_, _> = vk.phase0_commitment().bases().into_iter().collect();
@@ -176,7 +180,7 @@ where
 /// The labels are sorted, matching the key order of [`fixed_bases`]. Call this
 /// before having an actual verifying key (e.g. during setup) to size an
 /// accumulator correctly.
-pub fn fixed_base_labels<F: CircuitField, PCS: InCircuitPCS<F>>(
+pub fn fixed_base_labels<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
     cs: &ConstraintSystem<F>,
 ) -> Vec<PolynomialLabel> {
     let mut labels = PCS::fixed_base_labels(&cs.fixed_polys_labels());

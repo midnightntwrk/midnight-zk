@@ -47,7 +47,7 @@ use std::{
     slice,
 };
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 pub use utils::{balanced_chunks, roots};
 use utils::{cached_roots, compute_g};
 
@@ -87,7 +87,7 @@ impl<PCS, const LOG2_T_MAX: u32> Fflonk<PCS, LOG2_T_MAX> {
 
 impl<F, PCS, const LOG2_T_MAX: u32> PolynomialCommitmentScheme<F> for Fflonk<PCS, LOG2_T_MAX>
 where
-    F: PrimeField,
+    F: WithExtension<Ext = F>,
     PCS: InterleavedCommit<F, LOG2_T_MAX>,
 {
     type Parameters = <PCS as InterleavedCommit<F, LOG2_T_MAX>>::Parameters;
@@ -148,7 +148,7 @@ where
 
     fn squeeze_evaluation_point<T>(transcript: &mut T) -> F
     where
-        F: Sampleable<T::Hash>,
+        F::Ext: Sampleable<T::Hash>,
         T: Transcript,
     {
         PCS::squeeze_evaluation_point(transcript).pow_vartime([Self::T_MAX as u64])

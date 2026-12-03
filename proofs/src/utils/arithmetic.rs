@@ -12,8 +12,8 @@ use group::{
     ff::{BatchInvert, PrimeField},
     prime::PrimeCurveAffine,
 };
-use midnight_curves::fft::compute_twiddles;
 pub use midnight_curves::{CurveAffine, CurveExt};
+use midnight_curves::{ff_ext::ExtensionField, fft::compute_twiddles};
 use rayon::prelude::*;
 
 /// This represents an element of a group with basic operations that can be
@@ -94,21 +94,21 @@ fn group_butterflies<G: CurveExt>(a: &mut [G], twiddle_chunk: usize, twiddles: &
 /// Sequential Horner evaluation. Use inside `par_iter` batches where
 /// outer parallelism replaces the per-call parallelism of
 /// [`eval_polynomial`].
-pub fn eval_polynomial_seq<F: Field>(poly: &[F], point: F) -> F {
-    poly.iter().rev().fold(F::ZERO, |acc, coeff| acc * point + coeff)
+pub fn eval_polynomial_seq<F: Field, E: ExtensionField<F>>(poly: &[F], point: E) -> E {
+    poly.iter().rev().fold(E::ZERO, |acc, coeff| acc * point + E::from(*coeff))
 }
 
-/// Evaluates a polynomial (in coefficient form) at `point`.
-/// Internally parallel — for batched evaluations prefer
-/// [`eval_polynomial_seq`] inside a `par_iter`.
-pub fn eval_polynomial<F: Field>(poly: &[F], point: F) -> F {
+/// Evaluates a polynomial (in coefficient form) at `point`, of an extension
+/// of the field of its coefficients. Internally parallel — for batched
+/// evaluations prefer [`eval_polynomial_seq`] inside a `par_iter`.
+pub fn eval_polynomial<F: Field, E: ExtensionField<F>>(poly: &[F], point: E) -> E {
     let n = poly.len();
     let num_threads = rayon::current_num_threads();
     if n * 2 < num_threads {
         eval_polynomial_seq(poly, point)
     } else {
         let chunk_size = n.div_ceil(num_threads);
-        let mut parts = vec![F::ZERO; num_threads];
+        let mut parts = vec![E::ZERO; num_threads];
         rayon::scope(|scope| {
             for (chunk_idx, (out, poly)) in
                 parts.chunks_mut(1).zip(poly.chunks(chunk_size)).enumerate()
@@ -120,7 +120,7 @@ pub fn eval_polynomial<F: Field>(poly: &[F], point: F) -> F {
                 });
             }
         });
-        parts.iter().fold(F::ZERO, |acc, coeff| acc + coeff)
+        parts.iter().fold(E::ZERO, |acc, coeff| acc + coeff)
     }
 }
 

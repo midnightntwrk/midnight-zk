@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use ff::PrimeField;
+use midnight_curves::ff_ext::WithExtension;
 
 use crate::{
     plonk::{
@@ -12,12 +12,12 @@ use crate::{
 };
 
 #[derive(Debug)]
-pub struct Committed<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct Committed<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     commitment: PCS::Commitment,
     polynomial_labels: Vec<PolynomialLabel>,
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
     /// Builds the fixed group of the absorbed verifying key, which binds it to
     /// the transcript as reading a commitment from the proof does.
     pub(crate) fn from_key(vk: &AbsorbedVk<'_, F, PCS>) -> Committed<F, PCS> {
@@ -43,23 +43,23 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
 }
 
 #[derive(Debug)]
-pub struct Evaluated<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> {
+pub struct Evaluated<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> {
     pub(crate) committed: Committed<F, PCS>,
-    pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
+    pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>>,
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
     pub(crate) fn evaluate<T>(
         self,
         cs: &ConstraintSystem<F>,
-        x_rotations: &BTreeMap<Rotation, F>,
+        x_rotations: &BTreeMap<Rotation, F::Ext>,
         transcript: &mut T,
     ) -> Result<Evaluated<F, PCS>, Error>
     where
-        F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         T: Transcript,
     {
-        let mut evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>> = BTreeMap::new();
+        let mut evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>> = BTreeMap::new();
 
         for label in &self.polynomial_labels {
             let eval_points = argument::eval_points(cs, label, x_rotations);
@@ -83,10 +83,10 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> Committed<F, PCS> {
     }
 }
 
-impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> Evaluated<F, PCS> {
+impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> Evaluated<F, PCS> {
     /// Adds the evaluation `eval` at `point` of the group's polynomial `label`,
     /// one derived rather than read from the proof.
-    pub(crate) fn insert(&mut self, label: PolynomialLabel, point: F, eval: F) {
+    pub(crate) fn insert(&mut self, label: PolynomialLabel, point: F::Ext, eval: F::Ext) {
         self.evals_map.insert(label, vec![Evaluation { point, eval }]);
     }
 
