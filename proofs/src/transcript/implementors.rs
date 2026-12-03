@@ -6,11 +6,12 @@ use group::GroupEncoding;
 #[cfg(feature = "dev-curves")]
 use midnight_curves::{
     bn256::{Fr, G1},
-    goldilocks::Goldilocks,
+    goldilocks::{Goldilocks, GoldilocksExt2},
 };
 
 use crate::transcript::{
-    BLAKE2B_PREFIX_CHALLENGE, BLAKE2B_PREFIX_COMMON, Hashable, Sampleable, TranscriptHash,
+    BLAKE2B_PREFIX_CHALLENGE, BLAKE2B_PREFIX_COMMON, FieldEncoding, Hashable, Sampleable,
+    TranscriptHash,
 };
 
 impl TranscriptHash for Blake2bState {
@@ -104,36 +105,6 @@ impl Hashable<Blake2bState> for G1 {
     }
 }
 
-#[cfg(feature = "dev-curves")]
-impl Hashable<Blake2bState> for Fr {
-    fn to_input(&self) -> Vec<u8> {
-        self.to_bytes().to_vec()
-    }
-
-    fn to_bytes(&self) -> Vec<u8> {
-        self.to_bytes().to_vec()
-    }
-
-    fn read(buffer: &mut impl Read) -> io::Result<Self> {
-        let mut bytes = <Self as PrimeField>::Repr::default();
-
-        buffer.read_exact(bytes.as_mut())?;
-
-        Option::from(Self::from_repr(bytes))
-            .ok_or_else(|| io::Error::other("Invalid BN scalar encoding in proof"))
-    }
-}
-
-#[cfg(feature = "dev-curves")]
-impl Sampleable<Blake2bState> for Fr {
-    fn sample(hash_output: Vec<u8>) -> Self {
-        assert!(hash_output.len() <= 64);
-        let mut bytes = [0u8; 64];
-        bytes[..hash_output.len()].copy_from_slice(&hash_output);
-        Fr::from_uniform_bytes(&bytes)
-    }
-}
-
 // //////////////////////////////////////////////////////////
 // /// Implementation of Hashable for BLS12-381 with Blake //
 // //////////////////////////////////////////////////////////
@@ -158,35 +129,6 @@ impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for midnight_curves::G1Proj
     }
 }
 
-impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for midnight_curves::Fq {
-    fn to_input(&self) -> Vec<u8> {
-        self.to_repr().to_vec()
-    }
-
-    fn to_bytes(&self) -> Vec<u8> {
-        self.to_repr().to_vec()
-    }
-
-    fn read(buffer: &mut impl Read) -> io::Result<Self> {
-        let mut bytes = <Self as PrimeField>::Repr::default();
-
-        buffer.read_exact(bytes.as_mut())?;
-
-        Option::from(Self::from_repr(bytes))
-            .ok_or_else(|| io::Error::other("Invalid BLS12-381 scalar encoding in proof"))
-    }
-}
-
-impl Sampleable<Blake2bState> for midnight_curves::Fq {
-    fn sample(hash_output: Vec<u8>) -> Self {
-        assert!(hash_output.len() <= 64);
-        assert!(hash_output.len() >= (midnight_curves::Fq::NUM_BITS as usize / 8) + 12);
-        let mut bytes = [0u8; 64];
-        bytes[..hash_output.len()].copy_from_slice(&hash_output);
-        midnight_curves::Fq::from_uniform_bytes(&bytes)
-    }
-}
-
 /// WARNING: With a 32-byte hash output and a 255-bit scalar field, the
 /// statistical distance to uniform is not negligible, some field elements are
 /// about twice as likely as others. This is acceptable for Fiat-Shamir but
@@ -200,28 +142,65 @@ impl Sampleable<Blake2b256> for midnight_curves::Fq {
     }
 }
 
+/// Implements [`FieldEncoding`] for prime fields, as their canonical
+/// representation.
+macro_rules! impl_prime_field_encoding {
+    ($($field:ty),*) => {$(
+        impl FieldEncoding for $field {
+            const ENCODED_LEN: usize = core::mem::size_of::<<$field as PrimeField>::Repr>();
+
+            fn encode(&self) -> Vec<u8> {
+                self.to_repr().as_ref().to_vec()
+            }
+
+            fn decode(bytes: &[u8]) -> Option<Self> {
+                Self::from_repr(bytes.try_into().ok()?).into()
+            }
+        }
+    )*};
+}
+
+impl_prime_field_encoding!(midnight_curves::Fq);
 #[cfg(feature = "dev-curves")]
-impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for Goldilocks {
-    fn to_input(&self) -> Vec<u8> {
-        self.to_repr().to_vec()
+impl_prime_field_encoding!(Fr, Goldilocks);
+
+/// The coordinates' encodings, concatenated.
+#[cfg(feature = "dev-curves")]
+impl FieldEncoding for GoldilocksExt2 {
+    const ENCODED_LEN: usize = 2 * Goldilocks::ENCODED_LEN;
+
+    fn encode(&self) -> Vec<u8> {
+        [self.c0.encode(), self.c1.encode()].concat()
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
-        self.to_repr().to_vec()
-    }
-
-    fn read(buffer: &mut impl Read) -> io::Result<Self> {
-        let mut bytes = <Self as PrimeField>::Repr::default();
-        buffer.read_exact(bytes.as_mut())?;
-        Option::from(Self::from_repr(bytes))
-            .ok_or_else(|| io::Error::other("Invalid Goldilocks encoding in proof"))
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (c0, c1) = bytes.split_at_checked(Goldilocks::ENCODED_LEN)?;
+        Some(GoldilocksExt2 {
+            c0: Goldilocks::decode(c0)?,
+            c1: Goldilocks::decode(c1)?,
+        })
     }
 }
 
-#[cfg(feature = "dev-curves")]
-impl Sampleable<Blake2bState> for Goldilocks {
+impl<H: TranscriptHash<Input = Vec<u8>>, F: FieldEncoding> Hashable<H> for F {
+    fn to_input(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn read(buffer: &mut impl Read) -> io::Result<Self> {
+        let mut bytes = vec![0u8; F::ENCODED_LEN];
+        buffer.read_exact(&mut bytes)?;
+        F::decode(&bytes).ok_or_else(|| io::Error::other("Invalid field element encoding in proof"))
+    }
+}
+
+impl<F: FieldEncoding + FromUniformBytes<64>> Sampleable<Blake2bState> for F {
     fn sample(hash_output: Vec<u8>) -> Self {
         let bytes: [u8; 64] = hash_output.try_into().expect("Blake2b output is not 64 bytes");
-        Goldilocks::from_uniform_bytes(&bytes)
+        F::from_uniform_bytes(&bytes)
     }
 }

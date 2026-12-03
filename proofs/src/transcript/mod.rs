@@ -28,6 +28,19 @@ pub trait TranscriptHash: Clone {
     fn squeeze(&mut self) -> Self::Output;
 }
 
+/// A field whose elements byte-oriented transcripts absorb, as a canonical
+/// encoding of fixed length.
+pub trait FieldEncoding: ff::Field {
+    /// The length of the encoding, in bytes.
+    const ENCODED_LEN: usize;
+
+    /// The canonical encoding of `self`.
+    fn encode(&self) -> Vec<u8>;
+
+    /// The element whose canonical encoding is `bytes`, if any.
+    fn decode(bytes: &[u8]) -> Option<Self>;
+}
+
 /// Traits to represent values that can be hashed with a `TranscriptHash`
 pub trait Hashable<H: TranscriptHash>: Sized {
     /// Converts the hashable type to a format that can be hashed with `H`
