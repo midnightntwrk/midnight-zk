@@ -28,7 +28,7 @@ pub fn parse_trace<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<VerifierTrace<F, PCS>, Error>
 where
-    F: TranscriptField<T::Hash> + WithExtension + Ord,
+    F: TranscriptField<T::Hash> + WithExtension<Ext: TranscriptField<T::Hash>> + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: Transcript,
@@ -59,21 +59,21 @@ where
     let phase1_committed = argument::verifier::Committed::read(&vk.phase1_labels(), transcript)?;
 
     // Sample theta challenge for keeping lookup columns linearly independent
-    let theta: F = transcript.squeeze_challenge();
+    let theta: F::Ext = transcript.squeeze_challenge();
 
     // Sample beta challenge
-    let beta: F = transcript.squeeze_challenge();
+    let beta: F::Ext = transcript.squeeze_challenge();
 
     // Sample gamma challenge
-    let gamma: F = transcript.squeeze_challenge();
+    let gamma: F::Ext = transcript.squeeze_challenge();
 
     // Sample the trash challenge after the advices have been committed to
-    let trash_challenge: F = transcript.squeeze_challenge();
+    let trash_challenge: F::Ext = transcript.squeeze_challenge();
 
     let phase2_committed = argument::verifier::Committed::read(&vk.phase2_labels(), transcript)?;
 
     // Sample y challenge, which keeps the gates linearly independent.
-    let y: F = transcript.squeeze_challenge();
+    let y: F::Ext = transcript.squeeze_challenge();
 
     Ok(VerifierTrace {
         phase0_committed,
@@ -130,7 +130,7 @@ where
     // the transcript. The prover splits h(X) into `quotient_poly_degree + 1`
     // limbs, committed to as one group.
     let quotient_labels: Vec<_> = (0..vk.domain.get_quotient_poly_degree() + 1)
-        .map(PolynomialLabel::QuotientPiece)
+        .flat_map(|i| argument::coordinates::<F>(PolynomialLabel::QuotientPiece(i)))
         .collect();
     let quotient_committed = argument::verifier::Committed::read(&quotient_labels, transcript)?;
 
@@ -198,7 +198,7 @@ where
 
     let phase0_evals = &phase0_evaluated.evals_map;
     let phase1_evals = &phase1_evaluated.evals_map;
-    let phase2_evals = &phase2_evaluated.evals_map;
+    let phase2_evals = &argument::combine_coordinates::<F>(&phase2_evaluated.evals_map);
 
     // Evaluate the batched identities, nu(x)
     let nu_eval = evaluate_identities(
@@ -209,24 +209,31 @@ where
         phase2_evals,
         x,
         xn,
-        beta.into(),
-        gamma.into(),
-        theta.into(),
-        trash_challenge.into(),
-        y.into(),
+        beta,
+        gamma,
+        theta,
+        trash_challenge,
+        y,
     );
 
     // h_0(x) is derived from nu(x) = (x^n - 1) h(x), for
     // h(x) = h_0(x) + x^{n-S} h_1(x) + ..., so that opening h_0 at it checks
-    // the identities.
-    let higher_limbs = (quotient_evaluated.evals_map.values().skip(1).rev())
-        .fold(F::Ext::ZERO, |acc, evals| {
-            (acc + evals[0].eval()) * splitting_factor
-        });
+    // the identities. The proof holds every coordinate of h_0(x) but the first,
+    // which is derived from them, as the first element of the basis is 1.
+    let quotient_evals = argument::combine_coordinates::<F>(&quotient_evaluated.evals_map);
+    let higher_limbs = (quotient_evals.values().skip(1).rev()).fold(F::Ext::ZERO, |acc, evals| {
+        (acc + evals[0].eval()) * splitting_factor
+    });
     let vanishing_inv = Option::<F::Ext>::from((xn - F::Ext::ONE).invert())
         .ok_or(Error::ConstraintSystemFailure)?;
-    let h0_eval = nu_eval * vanishing_inv - higher_limbs;
-    quotient_evaluated.insert(PolynomialLabel::QuotientPiece(0), x, h0_eval);
+    let h0_labels = argument::coordinates::<F>(PolynomialLabel::QuotientPiece(0));
+    let h0_eval = (h0_labels.iter().enumerate().skip(1)).fold(
+        nu_eval * vanishing_inv - higher_limbs,
+        |acc, (i, label)| {
+            acc - argument::basis::<F>(i) * quotient_evaluated.evals_map[label][0].eval()
+        },
+    );
+    quotient_evaluated.insert(h0_labels[0].clone(), x, h0_eval);
 
     // Collect queries that are checked in the multi-open argument
     //

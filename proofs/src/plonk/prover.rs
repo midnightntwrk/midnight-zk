@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
     iter::{self},
+    marker::PhantomData,
     ops::RangeTo,
     slice,
 };
@@ -107,18 +108,9 @@ where
 
     let advice_polys = parse_advices(pk, circuit, instances, &mut rng)?;
 
-    // Helper: sample `num_sets` blinding vectors, each of length `inner_len`.
-    // Used to pre-generate every blinding the parallel compute sections below
-    // consume, since `&mut rng` cannot cross rayon thread boundaries.
-    let mut sample_blindings = |num_sets: usize, inner_len: usize| -> Vec<Vec<F>> {
-        (0..num_sets)
-            .map(|_| (0..inner_len).map(|_| F::random(&mut rng)).collect())
-            .collect()
-    };
-
     let num_lookups = pk.vk.cs.lookups.len();
     let mult_blinding_count = pk.vk.cs.blinding_factors() + 1;
-    let mult_blindings: Vec<Vec<F>> = sample_blindings(num_lookups, mult_blinding_count);
+    let mult_blindings: Vec<Vec<F>> = sample_blindings(&mut rng, num_lookups, mult_blinding_count);
 
     // Compute the multiplicities columns in parallel. They are committed to
     // below, as the phase1 argument group.
@@ -170,21 +162,23 @@ where
     )?;
 
     // Sample theta challenge for keeping lookup columns linearly independent
-    let theta: F = transcript.squeeze_challenge();
+    let theta: F::Ext = transcript.squeeze_challenge();
 
     // Sample beta challenge
-    let beta: F = transcript.squeeze_challenge();
+    let beta: F::Ext = transcript.squeeze_challenge();
 
     // Sample gamma challenge
-    let gamma: F = transcript.squeeze_challenge();
+    let gamma: F::Ext = transcript.squeeze_challenge();
 
     // Sample the trash challenge after the advices have been committed to
-    let trash_challenge: F = transcript.squeeze_challenge();
+    let trash_challenge: F::Ext = transcript.squeeze_challenge();
 
     let blinding_factors = pk.vk.cs.blinding_factors();
     let num_perm_sets = pk.vk.cs.permutation.num_sets(pk.vk.cs_degree);
-    let perm_blindings: Vec<Vec<F>> = sample_blindings(num_perm_sets, blinding_factors);
-    let logup_blindings: Vec<Vec<F>> = sample_blindings(logup_multiplicities_len, blinding_factors);
+    let perm_blindings: Vec<Vec<F::Ext>> =
+        sample_blindings(&mut rng, num_perm_sets, blinding_factors);
+    let logup_blindings: Vec<Vec<F::Ext>> =
+        sample_blindings(&mut rng, logup_multiplicities_len, blinding_factors);
 
     let mut phase2_polys_map: BTreeMap<PolynomialLabel, Polynomial<F, LagrangeCoeff>> =
         BTreeMap::new();
@@ -199,50 +193,28 @@ where
         perm_blindings,
     );
 
-    for (i, poly) in perm_z_polys.into_iter().enumerate() {
-        if phase2_polys_map
-            .insert(PolynomialLabel::PermutationAccumulator(i), poly)
-            .is_some()
-        {
-            return Err(Error::DuplicatedLabel);
-        }
+    for (i, poly) in perm_z_polys.iter().enumerate() {
+        let label = PolynomialLabel::PermutationAccumulator(i);
+        insert_coordinates(&mut phase2_polys_map, label, poly)?;
     }
 
-    let logup_polys_maps = logup_multiplicities
+    let logderivatives = logup_multiplicities
         .into_par_iter()
         .zip(logup_blindings.into_par_iter())
         .map(|(lookup, blindings)| lookup.compute_logderivative(pk, theta, beta, blindings))
-        .collect::<Result<Vec<_>, Error>>()?
-        .into_par_iter()
-        .map(|c| {
-            BTreeMap::from_iter(
-                [
-                    c.helper_polys_lagrange
-                        .into_par_iter()
-                        .enumerate()
-                        .map(|(j, p)| {
-                            (
-                                PolynomialLabel::LogupHelper(c.argument_index, j),
-                                domain.lagrange_from_vec(p),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    vec![(
-                        PolynomialLabel::LogupAggregator(c.argument_index),
-                        c.aggregator_poly,
-                    )],
-                ]
-                .concat(),
-            )
-        })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, Error>>()?;
 
-    for polys_map in logup_polys_maps {
-        for (label, p) in polys_map {
-            if phase2_polys_map.insert(label, p).is_some() {
-                return Err(Error::DuplicatedLabel);
-            }
+    for c in logderivatives {
+        for (j, values) in c.helper_polys_lagrange.into_iter().enumerate() {
+            let label = PolynomialLabel::LogupHelper(c.argument_index, j);
+            let poly = Polynomial {
+                values,
+                _marker: PhantomData,
+            };
+            insert_coordinates(&mut phase2_polys_map, label, &poly)?;
         }
+        let label = PolynomialLabel::LogupAggregator(c.argument_index);
+        insert_coordinates(&mut phase2_polys_map, label, &c.aggregator_poly)?;
     }
 
     for (i, trash) in pk.vk.cs.trashcans.iter().enumerate() {
@@ -254,9 +226,7 @@ where
             &instance.instance_values,
         );
 
-        if phase2_polys_map.insert(PolynomialLabel::Trash(i), p).is_some() {
-            return Err(Error::DuplicatedLabel);
-        }
+        insert_coordinates(&mut phase2_polys_map, PolynomialLabel::Trash(i), &p)?;
     }
 
     let phase2_committed = argument::prover::Committed::commit::<PCS, T, _>(
@@ -267,7 +237,7 @@ where
     )?;
 
     // Obtain challenge for keeping all separate gates linearly independent
-    let y: F = transcript.squeeze_challenge();
+    let y: F::Ext = transcript.squeeze_challenge();
 
     let InstanceSingle {
         instance_polys,
@@ -357,8 +327,9 @@ where
 
     let mut quotient_evaluated = quotient_committed.evaluate(cs, &x_rotations, transcript)?;
 
-    // h_0(x) is not written to the proof, the verifier derives it.
-    let h0 = PolynomialLabel::QuotientPiece(0);
+    // The first coordinate of h_0(x) is not written to the proof, the verifier
+    // derives it.
+    let h0 = argument::coordinates::<F>(PolynomialLabel::QuotientPiece(0)).swap_remove(0);
     let h0_eval = eval_polynomial(
         quotient_committed.poly(&h0).expect("a quotient limb h_0"),
         x,
@@ -556,7 +527,7 @@ where
 pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<F>>(
     pk: &ProvingKey<F, PCS>,
     trace: &ProverTrace<'_, F>,
-) -> Polynomial<F, ExtendedLagrangeCoeff> {
+) -> Polynomial<F::Ext, ExtendedLagrangeCoeff> {
     let ProverTrace {
         instance_polys,
         phase1_committed,
@@ -606,6 +577,9 @@ pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<
 /// Computes the quotient polynomial `h(X) = nu(X) / (X^n - 1)` and commits to
 /// it, writing the commitment to the transcript.
 ///
+/// `h(X)` is `F::Ext`-valued, it is processed and committed to as its
+/// base-field coordinates, labeled as given by [`argument::coordinates`].
+///
 /// `h(X)` is split into `d + 1` limbs `h_k(X)` of `n - S` coefficients, with
 /// `d = quotient_poly_degree`, `S = QUOTIENT_LIMB_BLINDERS` and
 /// `h(X) = Σ_k X^{k(n-S)} h_k(X)`, so that each can be committed with an SRS of
@@ -619,7 +593,7 @@ pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<
 pub(crate) fn compute_h_poly<F, PCS, T>(
     params: &PCS::Parameters,
     fft_domain: &FftDomain<F>,
-    nu_poly: Polynomial<F, ExtendedLagrangeCoeff>,
+    nu_poly: Polynomial<F::Ext, ExtendedLagrangeCoeff>,
     transcript: &mut T,
 ) -> Result<argument::prover::Committed<F, Coeff>, Error>
 where
@@ -629,44 +603,76 @@ where
     T: Transcript,
 {
     let domain = fft_domain.domain();
-    // Construct quotient polynomial h(X) = nu(X) / (X^n - 1) in evaluation form
-    let h_poly = domain.divide_by_vanishing_poly(nu_poly);
+    let nu_coords = argument::prover::split::<F, _>(&nu_poly);
+    drop(nu_poly);
 
-    // Convert h(X) to coefficient form
-    let mut h_poly = fft_domain.extended_to_coeff(h_poly);
+    let mut h_limbs = BTreeMap::new();
+    for (c, nu_poly) in nu_coords.into_iter().enumerate() {
+        // Construct quotient polynomial h(X) = nu(X) / (X^n - 1) in evaluation form
+        let h_poly = domain.divide_by_vanishing_poly(nu_poly);
 
-    // Let n  := size of the evaluation domain.
-    // Let cs := constrain system degree.
-    // Let d  := quotient poly degree = cs - 1.
-    // Hence, the degree of the quotient poly h(X) is cs*(n-1) - n = d*(n-1) - 1,
-    // and a domain of size d*(n-1) suffices to correctly represent it.
-    h_poly.truncate((domain.n - 1) as usize * domain.get_quotient_poly_degree());
+        // Convert h(X) to coefficient form
+        let mut h_poly = fft_domain.extended_to_coeff(h_poly);
 
-    // Split h(X) up into limbs and add inter-limb blinding so that
-    // individual limb commitments and evaluations do not leak information
-    // about h(X).
-    let limb_len = domain.n as usize - QUOTIENT_LIMB_BLINDERS;
-    let nb_limbs = domain.get_quotient_poly_degree() + 1;
-    assert!(
-        nb_limbs * limb_len >= h_poly.len(),
-        "the domain is too small to split the quotient into {nb_limbs} limbs"
-    );
-    h_poly.resize(nb_limbs * limb_len, F::ZERO);
-    let mut h_limbs = h_poly.chunks_exact(limb_len).map(|v| v.to_vec()).collect::<Vec<_>>();
-    drop(h_poly);
+        // Let n  := size of the evaluation domain.
+        // Let cs := constrain system degree.
+        // Let d  := quotient poly degree = cs - 1.
+        // Hence, the degree of the quotient poly h(X) is cs*(n-1) - n = d*(n-1) - 1,
+        // and a domain of size d*(n-1) suffices to correctly represent it.
+        h_poly.truncate((domain.n - 1) as usize * domain.get_quotient_poly_degree());
 
-    blind_quotient_limbs(&mut h_limbs);
+        // Split h(X) up into limbs and add inter-limb blinding so that
+        // individual limb commitments and evaluations do not leak information
+        // about h(X).
+        let limb_len = domain.n as usize - QUOTIENT_LIMB_BLINDERS;
+        let nb_limbs = domain.get_quotient_poly_degree() + 1;
+        assert!(
+            nb_limbs * limb_len >= h_poly.len(),
+            "the domain is too small to split the quotient into {nb_limbs} limbs"
+        );
+        h_poly.resize(nb_limbs * limb_len, F::ZERO);
+        let mut limbs = h_poly.chunks_exact(limb_len).map(|v| v.to_vec()).collect::<Vec<_>>();
+        drop(h_poly);
 
-    let h_limbs = (h_limbs.into_iter().enumerate())
-        .map(|(i, h_limb)| {
-            (
-                PolynomialLabel::QuotientPiece(i),
-                domain.coeff_from_vec(h_limb),
-            )
-        })
-        .collect();
+        blind_quotient_limbs(&mut limbs);
+
+        for (i, limb) in limbs.into_iter().enumerate() {
+            let label =
+                argument::coordinates::<F>(PolynomialLabel::QuotientPiece(i)).swap_remove(c);
+            h_limbs.insert(label, domain.coeff_from_vec(limb));
+        }
+    }
 
     argument::prover::Committed::commit::<PCS, T, _>(params, h_limbs, Polynomial::clone, transcript)
+}
+
+/// Samples `num_sets` blinding vectors of length `inner_len`. Every blinding
+/// the parallel sections of the prover consume is pre-generated, since
+/// `&mut rng` cannot cross rayon thread boundaries.
+pub(crate) fn sample_blindings<G: Field>(
+    rng: &mut impl RngCore,
+    num_sets: usize,
+    inner_len: usize,
+) -> Vec<Vec<G>> {
+    (0..num_sets)
+        .map(|_| (0..inner_len).map(|_| G::random(&mut *rng)).collect())
+        .collect()
+}
+
+/// Inserts the base-field coordinates of `poly` in `polys_map`, labeled as
+/// given by [`argument::coordinates`] of `label`.
+pub(crate) fn insert_coordinates<F: WithExtension>(
+    polys_map: &mut BTreeMap<PolynomialLabel, Polynomial<F, LagrangeCoeff>>,
+    label: PolynomialLabel,
+    poly: &Polynomial<F::Ext, LagrangeCoeff>,
+) -> Result<(), Error> {
+    let coords = argument::prover::split::<F, _>(poly);
+    for (label, coord) in argument::coordinates::<F>(label).into_iter().zip(coords) {
+        if polys_map.insert(label, coord).is_some() {
+            return Err(Error::DuplicatedLabel);
+        }
+    }
+    Ok(())
 }
 
 /// Blinds the limbs `h_k(X)` of `h(X) = Σ_k X^{k(n-S)} h_k(X)`, of `n - S`

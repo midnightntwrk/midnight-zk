@@ -38,6 +38,9 @@ pub enum PolynomialLabel {
     /// (before a label is attached) and for aggregate commitments produced by
     /// collapsing an MSM, which do not correspond to a single polynomial.
     NoLabel,
+    /// The `i`-th base-field coordinate of an extension-field-valued
+    /// polynomial.
+    Coordinate(Box<PolynomialLabel>, usize),
 }
 
 impl PolynomialLabel {
@@ -80,6 +83,7 @@ impl fmt::Display for PolynomialLabel {
                 write!(f, "collection({})", labels.join(", "))
             }
             Self::NoLabel => f.write_str("no_label"),
+            Self::Coordinate(label, i) => write!(f, "coordinate({label}, {i})"),
         }
     }
 }

@@ -1,6 +1,8 @@
+use std::marker::PhantomData;
+
 use ff::PrimeField;
 use group::ff::Field;
-use midnight_curves::ff_ext::ExtensionField;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 use super::{ConstraintSystem, Expression};
@@ -835,27 +837,47 @@ impl<F: PrimeField> Evaluator<F> {
         advice: &[Polynomial<F, B>],
         instance: &[Polynomial<F, B>],
         fixed: &[Polynomial<F, B>],
-        y: F,
-        beta: F,
-        gamma: F,
-        theta: F,
-        trash_challenge: F,
+        y: F::Ext,
+        beta: F::Ext,
+        gamma: F::Ext,
+        theta: F::Ext,
+        trash_challenge: F::Ext,
         phase1_committed: &argument::prover::Committed<F, Coeff>,
         phase2_committed: &argument::prover::Committed<F, Coeff>,
         l0: &Polynomial<F, B>,
         l_last: &Polynomial<F, B>,
         l_active_row: &Polynomial<F, B>,
         permutation_cosets: &[Polynomial<F, B>],
-    ) -> Polynomial<F, B> {
+    ) -> Polynomial<F::Ext, B>
+    where
+        F: WithExtension,
+    {
         let domain = fft_domain.domain();
         let log_scale = B::k(domain) - domain.k();
         let omega = B::omega(domain);
         let log_n = B::k(domain);
-        let one = F::ONE;
+        let one = F::Ext::ONE;
 
         let p = &cs.permutation;
 
-        let mut values = B::empty(domain);
+        let mut values = Polynomial::<F::Ext, B> {
+            values: vec![F::Ext::ZERO; B::len(domain)],
+            _marker: PhantomData,
+        };
+
+        // The `F::Ext`-valued phase-2 polynomial `label` in representation `B`,
+        // from its base-field coordinates.
+        let phase2_poly = |label: PolynomialLabel| {
+            let coords: Vec<Polynomial<F, B>> = (argument::coordinates::<F>(label).iter())
+                .map(|label| {
+                    let poly = phase2_committed
+                        .poly(label)
+                        .expect("the phase-2 group has a polynomial for each label");
+                    B::coeff_to_self(fft_domain, poly.clone())
+                })
+                .collect();
+            argument::prover::join::<F, B>(&coords)
+        };
 
         // Custom gates — flattened evaluator with const-generic batch size.
         // BATCH is a compile-time constant so LLVM fully unrolls the inner
@@ -865,7 +887,7 @@ impl<F: PrimeField> Evaluator<F> {
         let flat = &self.custom_gates_flat;
         let template = flat.new_values_buffer(&beta, &theta, &trash_challenge, &y);
         parallelize(&mut values, |values, start| {
-            flat.evaluate_chunk::<4, F, B>(
+            flat.evaluate_chunk::<4, F::Ext, B>(
                 &template, values, start, fixed, advice, instance, log_scale, log_n,
             );
         });
@@ -879,15 +901,9 @@ impl<F: PrimeField> Evaluator<F> {
 
             let num_sets = cs.permutation().num_sets(cs.degree());
 
-            let permutation_product_cosets: Vec<Polynomial<F, B>> = (0..num_sets)
+            let permutation_product_cosets: Vec<Polynomial<F::Ext, B>> = (0..num_sets)
                 .into_par_iter()
-                .map(|i| {
-                    let poly =
-                        phase2_committed.poly(&PolynomialLabel::PermutationAccumulator(i)).expect(
-                            "the phase-2 group has no polynomial for a permutation accumulator",
-                        );
-                    B::coeff_to_self(fft_domain, poly.clone())
-                })
+                .map(|i| phase2_poly(PolynomialLabel::PermutationAccumulator(i)))
                 .collect();
 
             let first_set_permutation_product_coset = permutation_product_cosets.first().unwrap();
@@ -943,7 +959,7 @@ impl<F: PrimeField> Evaluator<F> {
                             })
                             .zip(cosets.iter())
                         {
-                            left *= values[idx] + beta * permutation[idx] + gamma;
+                            left *= beta * permutation[idx] + gamma + F::Ext::from(values[idx]);
                         }
 
                         let mut right = permutation_product_coset[idx];
@@ -952,8 +968,8 @@ impl<F: PrimeField> Evaluator<F> {
                             Any::Fixed => &fixed[column.index()],
                             Any::Instance => &instance[column.index()],
                         }) {
-                            right *= values[idx] + current_delta + gamma;
-                            current_delta *= &F::DELTA;
+                            right *= current_delta + gamma + F::Ext::from(values[idx]);
+                            current_delta *= F::DELTA;
                         }
 
                         *value = *value * y + (left - right) * l_active_row[idx];
@@ -977,29 +993,17 @@ impl<F: PrimeField> Evaluator<F> {
                     .poly(&PolynomialLabel::LogupMultiplicities(*argument_index))
                     .unwrap();
 
-                let helper_polys: Vec<_> = (0..lookup.input_expression_chunks.len())
-                    .map(|j| {
-                        phase2_committed
-                            .poly(&PolynomialLabel::LogupHelper(*argument_index, j))
-                            .unwrap()
-                    })
-                    .collect();
-
-                let aggregator_poly = phase2_committed
-                    .poly(&PolynomialLabel::LogupAggregator(*argument_index))
-                    .unwrap();
-
                 // Compute cosets
 
                 let multiplicities_coset =
                     B::coeff_to_self(fft_domain, multiplicities_poly.clone());
 
-                let helper_cosets: Vec<_> = helper_polys
-                    .into_iter()
-                    .map(|h| B::coeff_to_self(fft_domain, h.clone()))
+                let helper_cosets: Vec<_> = (0..lookup.input_expression_chunks.len())
+                    .map(|j| phase2_poly(PolynomialLabel::LogupHelper(*argument_index, j)))
                     .collect();
 
-                let aggregator_poly = B::coeff_to_self(fft_domain, aggregator_poly.clone());
+                let aggregator_poly =
+                    phase2_poly(PolynomialLabel::LogupAggregator(*argument_index));
 
                 (helper_cosets, aggregator_poly, multiplicities_coset)
             })
@@ -1007,12 +1011,8 @@ impl<F: PrimeField> Evaluator<F> {
 
         // Pre-compute all trash cosets in parallel (lookup cosets
         // are already pre-computed above).
-        let trash_cosets: Vec<_> = phase2_committed
-            .par_polys()
-            .filter_map(|(label, trash_poly)| match label {
-                PolynomialLabel::Trash(_) => Some(B::coeff_to_self(fft_domain, trash_poly.clone())),
-                _ => None,
-            })
+        let trash_cosets: Vec<_> = (cs.trashcans.par_iter())
+            .map(|trash| phase2_poly(PolynomialLabel::Trash(trash.argument_index)))
             .collect();
 
         // Pre-resolve lookup output indices for the flat evaluator.
@@ -1050,7 +1050,7 @@ impl<F: PrimeField> Evaluator<F> {
         // over `values`, using flattened evaluators for reduced dispatch.
         parallelize(&mut values, |values, start| {
             // Per-thread flat values buffers for all lookups.
-            let mut all_lookup_bufs: Vec<Vec<Vec<F>>> = self
+            let mut all_lookup_bufs: Vec<Vec<Vec<F::Ext>>> = self
                 .lookups_flat
                 .iter()
                 .map(|batch| {
@@ -1061,7 +1061,7 @@ impl<F: PrimeField> Evaluator<F> {
                 })
                 .collect();
             // Per-thread flat values buffers for all trash arguments.
-            let mut trash_bufs: Vec<Vec<F>> = self
+            let mut trash_bufs: Vec<Vec<F::Ext>> = self
                 .trashcans_flat
                 .iter()
                 .map(|flat| flat.new_values_buffer(&beta, &theta, &trash_challenge, &y))
@@ -1090,9 +1090,9 @@ impl<F: PrimeField> Evaluator<F> {
                 {
                     *value = *value * y + aggregator_coset[idx] * (l0[idx] + l_last[idx]);
 
-                    let mut sum_helpers = F::ZERO;
-                    let mut table_value = F::ZERO;
-                    let mut selector = F::ZERO;
+                    let mut sum_helpers = F::Ext::ZERO;
+                    let mut table_value = F::Ext::ZERO;
+                    let mut selector = F::Ext::ZERO;
                     let flat_batch = &self.lookups_flat[n];
                     let output_batch = &lookup_output_indices[n];
                     let bufs = &mut all_lookup_bufs[n];
@@ -1101,13 +1101,13 @@ impl<F: PrimeField> Evaluator<F> {
                         for (ri, rot) in flat.rotations.iter().enumerate() {
                             rot_indices[ri] = get_rotation_idx(idx, *rot, log_scale, log_n);
                         }
-                        flat.evaluate::<F, B>(
+                        flat.evaluate::<F::Ext, B>(
                             &mut bufs[fi],
                             fixed,
                             advice,
                             instance,
                             &rot_indices,
-                            &F::ZERO,
+                            &F::Ext::ZERO,
                         );
 
                         let (spp_idx, prod_idx, tbl_idx, sel_idx) = output_batch[fi];
@@ -1130,12 +1130,12 @@ impl<F: PrimeField> Evaluator<F> {
                     // Accumulator constraint:
                     // (Z(ωX) - Z(X)- s·Σᵢhᵢ(X))·(t(X) + β) + m(X) = 0
                     *value = *value * y
-                        + l_active_row[idx]
-                            * ((aggregator_coset[r_next]
-                                - aggregator_coset[idx]
-                                - selector * sum_helpers)
-                                * table_value
-                                + multiplicities_coset[idx]);
+                        + ((aggregator_coset[r_next]
+                            - aggregator_coset[idx]
+                            - selector * sum_helpers)
+                            * table_value
+                            + F::Ext::from(multiplicities_coset[idx]))
+                            * l_active_row[idx];
                 }
 
                 // --- Trash constraints ---
@@ -1144,17 +1144,17 @@ impl<F: PrimeField> Evaluator<F> {
                     for (ri, rot) in flat.rotations.iter().enumerate() {
                         rot_indices[ri] = get_rotation_idx(idx, *rot, log_scale, log_n);
                     }
-                    let compressed_expression = flat.evaluate::<F, B>(
+                    let compressed_expression = flat.evaluate::<F::Ext, B>(
                         &mut trash_bufs[n],
                         fixed,
                         advice,
                         instance,
                         &rot_indices,
-                        &F::ZERO,
+                        &F::Ext::ZERO,
                     );
 
                     let q = fixed[trash_selector_cols[n]][idx];
-                    *value = *value * y + (compressed_expression - (one - q) * trash_poly[idx]);
+                    *value = *value * y + (compressed_expression - trash_poly[idx] * (F::ONE - q));
                 }
             }
         });

@@ -572,7 +572,8 @@ impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> 
     }
 
     /// The labels of the phase2 group: the permutation accumulators, the logup
-    /// helpers and aggregators, and the trash polynomials.
+    /// helpers and aggregators, and the trash polynomials, as given by
+    /// [`argument::coordinates`].
     pub(crate) fn phase2_labels(&self) -> Vec<PolynomialLabel> {
         let mut labels = self.cs.permutation.accumulator_labels(self.cs_degree);
         for (argument_index, logup_argument) in self.cs.lookups.iter().enumerate() {
@@ -582,7 +583,7 @@ impl<F: WithExtension, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> 
         }
         labels.extend((0..self.cs.lookups.len()).map(PolynomialLabel::LogupAggregator));
         labels.extend((self.cs.trashcans.iter()).map(|t| PolynomialLabel::Trash(t.argument_index)));
-        labels
+        labels.into_iter().flat_map(argument::coordinates::<F>).collect()
     }
 }
 

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use ff::PrimeField;
+use ff::{Field, PrimeField};
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 
 use crate::{
     plonk::ConstraintSystem,
@@ -85,6 +86,55 @@ pub(crate) fn eval_points<F: PrimeField, E: Copy>(
         // the `insert` of each `Evaluated`.
         PolynomialLabel::QuotientPiece(0) => vec![],
         PolynomialLabel::QuotientPiece(_) => vec![at(Rotation::cur())],
+        // The verifier derives the first coordinate of h_0(x) from h_0(x) and
+        // the others.
+        PolynomialLabel::Coordinate(label, i) => match **label {
+            PolynomialLabel::QuotientPiece(0) if *i > 0 => vec![at(Rotation::cur())],
+            _ => eval_points(cs, label, x_rotations),
+        },
         _ => unreachable!(),
     }
+}
+
+/// The labels of the base-field coordinates of the `F::Ext`-valued polynomial
+/// `label`: `label` itself if `F::Ext = F`.
+pub(crate) fn coordinates<F: WithExtension>(label: PolynomialLabel) -> Vec<PolynomialLabel> {
+    match F::Ext::DEGREE {
+        1 => vec![label],
+        d => (0..d)
+            .map(|i| PolynomialLabel::Coordinate(Box::new(label.clone()), i))
+            .collect(),
+    }
+}
+
+/// The `i`-th element of the basis of `F::Ext` over `F`.
+pub(crate) fn basis<F: WithExtension>(i: usize) -> F::Ext {
+    let mut coords = vec![F::ZERO; F::Ext::DEGREE];
+    coords[i] = F::ONE;
+    F::Ext::from_coords(&coords)
+}
+
+/// The evaluations of `evals_map`, those of coordinates of the same polynomial
+/// recombined into those of the polynomial.
+pub(crate) fn combine_coordinates<F: WithExtension>(
+    evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>>,
+) -> BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>> {
+    let mut combined: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>> = BTreeMap::new();
+    for (label, evals) in evals_map {
+        let (label, e_i) = match label {
+            PolynomialLabel::Coordinate(label, i) => ((**label).clone(), basis::<F>(*i)),
+            _ => (label.clone(), F::Ext::ONE),
+        };
+        let zeros = || {
+            (evals.iter()).map(|e| Evaluation {
+                point: e.point,
+                eval: F::Ext::ZERO,
+            })
+        };
+        let acc = combined.entry(label).or_insert_with(|| zeros().collect());
+        for (acc, e) in acc.iter_mut().zip(evals) {
+            acc.eval += e_i * e.eval;
+        }
+    }
+    combined
 }

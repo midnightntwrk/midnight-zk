@@ -1,10 +1,8 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, marker::PhantomData};
 
 use ff::PrimeField;
-use midnight_curves::ff_ext::WithExtension;
-use rayon::iter::{
-    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
-};
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
+use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
     plonk::{
@@ -54,13 +52,6 @@ impl<F: PrimeField, B: PolynomialRepresentation> Committed<F, B> {
             "the labels are not a run of consecutive labels of the group"
         );
         &self.polys[start..end]
-    }
-
-    /// The group's labeled polynomials, in parallel.
-    pub(crate) fn par_polys(
-        &self,
-    ) -> impl ParallelIterator<Item = (&PolynomialLabel, &Polynomial<F, B>)> {
-        self.labels.par_iter().zip(self.polys.par_iter())
     }
 }
 
@@ -214,5 +205,37 @@ impl<F: WithExtension> Evaluated<'_, F> {
                 )
             })
         })
+    }
+}
+
+/// The base-field coordinates of `poly`, in the order of
+/// [`argument::coordinates`].
+pub(crate) fn split<F: WithExtension, B: Sync>(
+    poly: &Polynomial<F::Ext, B>,
+) -> Vec<Polynomial<F, B>> {
+    (0..F::Ext::DEGREE)
+        .map(|i| Polynomial {
+            values: poly.values.par_iter().map(|v| v.coord(i)).collect(),
+            _marker: PhantomData,
+        })
+        .collect()
+}
+
+/// The `F::Ext`-valued polynomial of base-field coordinates `coords`, in the
+/// order of [`argument::coordinates`].
+pub(crate) fn join<F: WithExtension, B: Sync>(
+    coords: &[Polynomial<F, B>],
+) -> Polynomial<F::Ext, B> {
+    let basis: Vec<F::Ext> = (0..coords.len()).map(argument::basis::<F>).collect();
+    Polynomial {
+        values: (0..coords[0].len())
+            .into_par_iter()
+            .map(|j| {
+                // The first element of the basis is 1.
+                (coords[1..].iter().zip(&basis[1..]))
+                    .fold(F::Ext::from(coords[0][j]), |acc, (c, e)| acc + *e * c[j])
+            })
+            .collect(),
+        _marker: PhantomData,
     }
 }

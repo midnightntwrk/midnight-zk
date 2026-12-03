@@ -1,6 +1,6 @@
 //! Benchmarking utilities for the PLONK prover.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, marker::PhantomData};
 
 use criterion::BenchmarkGroup;
 use rand_core::{CryptoRng, RngCore};
@@ -14,7 +14,8 @@ use crate::{
         circuit::Circuit,
         logup,
         prover::{
-            compute_h_poly, compute_instances, compute_nu_poly, compute_queries, parse_advices,
+            compute_h_poly, compute_instances, compute_nu_poly, compute_queries,
+            insert_coordinates, parse_advices, sample_blindings,
             write_instance_evals_to_transcript,
         },
         traces::ProverTrace,
@@ -212,27 +213,26 @@ where
     };
 
     // Sample theta challenge for keeping lookup columns linearly independent
-    let theta: F = transcript.squeeze_challenge();
+    let theta: F::Ext = transcript.squeeze_challenge();
 
     // Sample beta challenge
-    let beta: F = transcript.squeeze_challenge();
+    let beta: F::Ext = transcript.squeeze_challenge();
 
     // Sample gamma challenge
-    let gamma: F = transcript.squeeze_challenge();
+    let gamma: F::Ext = transcript.squeeze_challenge();
 
     // Sample the trash challenge after the advices have been committed to
-    let trash_challenge: F = transcript.squeeze_challenge();
+    let trash_challenge: F::Ext = transcript.squeeze_challenge();
 
     // Pre-generate permutation blindings for the per-iteration compute.
     let blinding_factors = pk.vk.cs.blinding_factors();
     let chunk_len = pk.vk.cs_degree - 2;
     let num_perm_sets = pk.vk.cs.permutation.columns.chunks(chunk_len).len();
-    let perm_blindings: Vec<Vec<F>> = (0..num_perm_sets)
-        .map(|_| (0..blinding_factors).map(|_| F::random(&mut rng)).collect())
-        .collect();
+    let perm_blindings: Vec<Vec<F::Ext>> =
+        sample_blindings(&mut rng, num_perm_sets, blinding_factors);
 
     // Compute the permutation accumulators.
-    let compute_perm_z_polys = |perm_blindings: Vec<Vec<F>>| {
+    let compute_perm_z_polys = |perm_blindings: Vec<Vec<F::Ext>>| {
         pk.vk.cs.permutation.compute_z_polys::<F, PCS, _>(
             pk,
             phase1_committed.polys_of(&advice_labels),
@@ -256,16 +256,15 @@ where
     };
 
     // Pre-generate logderivative blindings, one vector per lookup.
-    let logup_blindings: Vec<Vec<F>> = (0..logup_multiplicities.len())
-        .map(|_| (0..blinding_factors).map(|_| F::random(&mut rng)).collect())
-        .collect();
+    let logup_blindings: Vec<Vec<F::Ext>> =
+        sample_blindings(&mut rng, logup_multiplicities.len(), blinding_factors);
 
     // Construct the lookup product polynomials. `compute_logderivative` returns
     // the helper polynomials and the aggregator without touching the transcript;
     // they are committed further below, as part of the phase2 argument group.
     let logup_phase2_polys = |multiplicities: Vec<logup::prover::ComputedMultiplicities<F>>,
-                              blindings: Vec<Vec<F>>|
-     -> Result<Vec<PhaseGroupPolys<F>>, Error> {
+                              blindings: Vec<Vec<F::Ext>>|
+     -> Result<Vec<PhaseGroupPolys<F::Ext>>, Error> {
         Ok(multiplicities
             .into_par_iter()
             .zip(blindings.into_par_iter())
@@ -278,10 +277,13 @@ where
                         c.helper_polys_lagrange
                             .into_iter()
                             .enumerate()
-                            .map(|(j, p)| {
+                            .map(|(j, values)| {
                                 (
                                     PolynomialLabel::LogupHelper(c.argument_index, j),
-                                    domain.lagrange_from_vec(p),
+                                    Polynomial {
+                                        values,
+                                        _marker: PhantomData,
+                                    },
                                 )
                             })
                             .collect::<Vec<_>>(),
@@ -313,27 +315,21 @@ where
     // CAVEAT: this stage used to commit the trash polynomials alone. It now
     // covers the logup polynomials too, so its cost is not comparable with the
     // same line from earlier revisions.
-    let build_phase2_polys_map = |logup_polys_maps: Vec<PhaseGroupPolys<F>>,
-                                  perm_z_polys: Vec<Polynomial<F, LagrangeCoeff>>,
+    let build_phase2_polys_map = |logup_polys_maps: Vec<PhaseGroupPolys<F::Ext>>,
+                                  perm_z_polys: Vec<Polynomial<F::Ext, LagrangeCoeff>>,
                                   advice_polys: &[Polynomial<F, LagrangeCoeff>],
                                   instance_values: &[Polynomial<F, LagrangeCoeff>]|
      -> Result<PhaseGroupPolys<F>, Error> {
         let mut phase2_polys_map = BTreeMap::new();
 
-        for (i, poly) in perm_z_polys.into_iter().enumerate() {
-            if phase2_polys_map
-                .insert(PolynomialLabel::PermutationAccumulator(i), poly)
-                .is_some()
-            {
-                return Err(Error::DuplicatedLabel);
-            }
+        for (i, poly) in perm_z_polys.iter().enumerate() {
+            let label = PolynomialLabel::PermutationAccumulator(i);
+            insert_coordinates(&mut phase2_polys_map, label, poly)?;
         }
 
         for polys_map in logup_polys_maps {
             for (label, p) in polys_map {
-                if phase2_polys_map.insert(label, p).is_some() {
-                    return Err(Error::DuplicatedLabel);
-                }
+                insert_coordinates(&mut phase2_polys_map, label, &p)?;
             }
         }
 
@@ -346,9 +342,7 @@ where
                 instance_values,
             );
 
-            if phase2_polys_map.insert(PolynomialLabel::Trash(i), p).is_some() {
-                return Err(Error::DuplicatedLabel);
-            }
+            insert_coordinates(&mut phase2_polys_map, PolynomialLabel::Trash(i), &p)?;
         }
 
         Ok(phase2_polys_map)
@@ -398,7 +392,7 @@ where
     };
 
     // Obtain challenge for keeping all separate gates linearly independent
-    let y: F = transcript.squeeze_challenge();
+    let y: F::Ext = transcript.squeeze_challenge();
 
     let instance_polys = instance.instance_polys;
     let instance_values = instance.instance_values;
@@ -535,8 +529,9 @@ where
     let phase2_evaluated = phase2_committed.evaluate(cs, &x_rotations, transcript)?;
     let mut quotient_evaluated = quotient_committed.evaluate(cs, &x_rotations, transcript)?;
 
-    // h_0(x) is not written to the proof, the verifier derives it.
-    let h0 = PolynomialLabel::QuotientPiece(0);
+    // The first coordinate of h_0(x) is not written to the proof, the verifier
+    // derives it.
+    let h0 = argument::coordinates::<F>(PolynomialLabel::QuotientPiece(0)).swap_remove(0);
     let h0_eval = eval_polynomial(
         quotient_committed.poly(&h0).expect("a quotient limb h_0"),
         x,
