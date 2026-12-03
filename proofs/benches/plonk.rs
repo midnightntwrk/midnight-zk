@@ -253,15 +253,14 @@ fn criterion_benchmark(c: &mut Criterion) {
 
     fn keygen<PCS: PolynomialCommitmentScheme<Scalar>>(
         k: u32,
-    ) -> (PCS::Parameters, ProvingKey<Scalar, PCS>) {
-        let params = PCS::gen_params(k);
+        params: &PCS::Parameters,
+    ) -> ProvingKey<Scalar, PCS> {
         let empty_circuit: MyCircuit<Scalar> = MyCircuit {
             a: Value::unknown(),
             k,
         };
-        let vk = keygen_vk_with_k(&params, &empty_circuit, k).expect("keygen_vk should not fail");
-        let pk = keygen_pk(vk, &empty_circuit).expect("keygen_pk should not fail");
-        (params, pk)
+        let vk = keygen_vk_with_k(params, &empty_circuit, k).expect("keygen_vk should not fail");
+        keygen_pk(vk, &empty_circuit).expect("keygen_pk should not fail")
     }
 
     fn prover<PCS>(k: u32, params: &PCS::Parameters, pk: &ProvingKey<Scalar, PCS>) -> Vec<u8>
@@ -320,8 +319,9 @@ fn criterion_benchmark(c: &mut Criterion) {
         let mut keygen_group = c.benchmark_group("plonk-keygen");
         keygen_group.sample_size(10);
         for k in k_range.clone() {
+            let params = PCS::gen_params(k);
             keygen_group.bench_with_input(BenchmarkId::new(name, k), &k, |b, &k| {
-                b.iter(|| keygen::<PCS>(k));
+                b.iter(|| keygen::<PCS>(k, &params));
             });
         }
         keygen_group.finish();
@@ -329,7 +329,8 @@ fn criterion_benchmark(c: &mut Criterion) {
         let mut prover_group = c.benchmark_group("plonk-prover");
         prover_group.sample_size(10);
         for k in k_range.clone() {
-            let (params, pk) = keygen::<PCS>(k);
+            let params = PCS::gen_params(k);
+            let pk = keygen::<PCS>(k, &params);
 
             prover_group.bench_with_input(
                 BenchmarkId::new(name, k),
@@ -343,7 +344,8 @@ fn criterion_benchmark(c: &mut Criterion) {
 
         let mut verifier_group = c.benchmark_group("plonk-verifier");
         for k in k_range {
-            let (params, pk) = keygen::<PCS>(k);
+            let params = PCS::gen_params(k);
+            let pk = keygen::<PCS>(k, &params);
             let proof = prover(k, &params, &pk);
             let verifier_params = PCS::get_verifier_params(&params);
 
