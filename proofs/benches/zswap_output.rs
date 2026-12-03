@@ -36,6 +36,8 @@ use sha2::Digest;
 
 type F = midnight_curves::Fq;
 
+const K: u32 = 14;
+
 type CoinCom = [u8; 32];
 type ValueCom = JubjubSubgroup;
 
@@ -243,7 +245,7 @@ fn sample_zswap_inputs() -> (Vec<F>, MidnightCircuit<'static, ZSwapOutputCircuit
         &ZSwapOutputCircuit,
         Value::known(instance),
         Value::known(witness),
-        None,
+        Some(K),
     );
 
     (
@@ -256,7 +258,6 @@ fn bench_zswap_output<PCS>(c: &mut Criterion, name: &str)
 where
     PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<blake2b_simd::State>>,
 {
-    const K: u32 = 14;
     let srs = PCS::gen_params(K);
 
     let circuit = MidnightCircuit::from_relation(&ZSwapOutputCircuit, Some(K));
