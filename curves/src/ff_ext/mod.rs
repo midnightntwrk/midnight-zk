@@ -3,7 +3,56 @@
 pub mod inverse;
 pub mod jacobi;
 
+use ff::{Field, PrimeField};
+use group::ScalarMulOwned;
 use subtle::{Choice, ConstantTimeEq};
+
+/// A finite extension of the field `F`, of degree [`DEGREE`](Self::DEGREE),
+/// with a fixed basis `e_0 = 1, e_1, ..., e_{DEGREE-1}` over `F`.
+pub trait ExtensionField<F: Field>: Field + From<F> + ScalarMulOwned<F> {
+    /// The degree of the extension.
+    const DEGREE: usize;
+
+    /// The `i`-th coordinate of `self` in the basis of the extension.
+    fn coord(&self, i: usize) -> F;
+
+    /// The element of coordinates `coords`, of length [`DEGREE`](Self::DEGREE).
+    fn from_coords(coords: &[F]) -> Self;
+}
+
+/// Every field is an extension of degree 1 of itself.
+impl<F: Field> ExtensionField<F> for F {
+    const DEGREE: usize = 1;
+
+    fn coord(&self, i: usize) -> F {
+        assert_eq!(i, 0, "a field has a single coordinate over itself");
+        *self
+    }
+
+    fn from_coords(coords: &[F]) -> Self {
+        assert_eq!(
+            coords.len(),
+            1,
+            "a field has a single coordinate over itself"
+        );
+        coords[0]
+    }
+}
+
+/// A prime field together with the extension its proofs draw challenges from.
+pub trait WithExtension: PrimeField {
+    /// The field of the challenges.
+    type Ext: ExtensionField<Self>;
+}
+
+impl WithExtension for crate::Fq {
+    type Ext = Self;
+}
+
+#[cfg(any(test, feature = "dev-curves"))]
+impl WithExtension for crate::bn256::Fr {
+    type Ext = Self;
+}
 
 /// Legendre symbol trait for computing quadratic residuosity.
 pub trait Legendre {
