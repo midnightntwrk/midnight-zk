@@ -273,7 +273,7 @@ where
         base_powers: bs,
         double_base_powers: bs_sqrd,
         auxiliary,
-    } = &*field_chip_config.constants;
+    } = &field_chip_config.constants;
 
     let x_norm = &base_chip.normalize(layouter, x)?;
     let y_norm = &base_chip.normalize(layouter, y)?;

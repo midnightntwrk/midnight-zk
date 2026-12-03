@@ -82,7 +82,7 @@ where
         base_powers: bs,
         double_base_powers: bs2,
         auxiliary,
-    } = &*fcc.constants;
+    } = &fcc.constants;
 
     let (px, py) = p;
     let (rx, ry) = r;

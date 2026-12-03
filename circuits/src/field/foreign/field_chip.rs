@@ -295,7 +295,7 @@ pub struct FieldChipConfig {
     norm_config: norm::NormConfig,
     /// The constants of the emulation, shared by the gates of this chip and
     /// of the curve chips built on it.
-    pub constants: std::rc::Rc<EmulationConstants>,
+    pub constants: EmulationConstants,
     /// Column for input x
     pub x_cols: Vec<Column<Advice>>,
     /// Column for input y
@@ -1384,7 +1384,7 @@ where
         FieldChipConfig {
             mul_config,
             norm_config,
-            constants: std::rc::Rc::new(EmulationConstants::new::<F, K, P>()),
+            constants: EmulationConstants::new::<F, K, P>(),
             x_cols,
             y_cols,
             z_cols,
