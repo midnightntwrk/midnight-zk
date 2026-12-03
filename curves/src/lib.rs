@@ -35,6 +35,9 @@ pub mod curve25519;
 #[cfg(any(test, feature = "dev-curves"))]
 pub mod bn256;
 
+#[cfg(any(test, feature = "dev-curves"))]
+pub mod goldilocks;
+
 // Re-exports for production curves
 pub use bls12_381::{
     A, B, Bls12, Fp, Fq, G1Affine, G1Projective, G2Affine, G2Prepared, G2Projective, Gt,
