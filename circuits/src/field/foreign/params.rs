@@ -97,9 +97,13 @@ pub trait FieldEmulationParams<F: CircuitField, K: CircuitField>:
 pub struct AuxiliaryModulus {
     /// The auxiliary modulus.
     pub modulus: BI,
-    /// [`FieldEmulationParams::base_powers`] modulo `modulus`.
+    /// [`EmulationConstants::base_powers`] reduced modulo `modulus`: the i-th
+    /// element is `(B^i mod q) mod modulus`, where `B` is the base and `q` the
+    /// emulated modulus. Both reductions are needed, see
+    /// <https://eprint.iacr.org/2025/695.pdf>.
     pub base_powers: Vec<BI>,
-    /// [`FieldEmulationParams::double_base_powers`] modulo `modulus`.
+    /// [`EmulationConstants::double_base_powers`] reduced modulo `modulus`:
+    /// the (i * nb_limbs + j)-th element is `(B^(i+j) mod q) mod modulus`.
     pub double_base_powers: Vec<BI>,
 }
 
@@ -110,9 +114,13 @@ pub struct AuxiliaryModulus {
 pub struct EmulationConstants {
     /// The emulated modulus.
     pub modulus: BI,
-    /// [`FieldEmulationParams::base_powers`].
+    /// [`FieldEmulationParams::base_powers`], reduced modulo `modulus` by its
+    /// default implementation: the i-th element is `B^i mod modulus`, where
+    /// `B` is the base.
     pub base_powers: Vec<BI>,
-    /// [`FieldEmulationParams::double_base_powers`].
+    /// [`FieldEmulationParams::double_base_powers`], reduced modulo `modulus`
+    /// by its default implementation: the (i * nb_limbs + j)-th element is
+    /// `B^(i+j) mod modulus`.
     pub double_base_powers: Vec<BI>,
     /// [`FieldEmulationParams::moduli`], with the powers modulo each of them.
     pub auxiliary: Vec<AuxiliaryModulus>,
