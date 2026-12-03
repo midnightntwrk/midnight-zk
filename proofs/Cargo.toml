@@ -83,5 +83,9 @@ committed-instances = []
 # Feature to expose internal prover types and benchmarking utilities.
 bench-internal = ["criterion"]
 
+# Feature to expose an unsound polynomial commitment scheme that commits to
+# nothing and accepts every opening, for measuring the cost of the real ones.
+dummy-pcs = []
+
 [lib]
 bench = false

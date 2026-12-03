@@ -26,6 +26,10 @@ pub mod kzg;
 /// fflonk over an inner polynomial commitment scheme
 pub mod fflonk;
 
+/// An unsound polynomial commitment scheme, for benchmarking
+#[cfg(feature = "dummy-pcs")]
+pub mod dummy;
+
 pub mod commitment;
 
 pub use domain::*;
