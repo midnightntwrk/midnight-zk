@@ -9,13 +9,127 @@
 //! Commitments are empty: they occupy no bytes in proofs and verifying keys,
 //! and are not absorbed into transcripts.
 
-use std::io::{self, Read};
+use std::{
+    hash::Hash,
+    io::{self, Read},
+};
+
+use ff::PrimeField;
 
 use crate::{
-    poly::query::PolynomialLabel,
-    transcript::{Hashable, TranscriptHash},
+    poly::{
+        Error, Polynomial, PolynomialRepresentation, ProverQuery, VerifierQuery,
+        commitment::{Guard, PolynomialCommitmentScheme},
+        query::PolynomialLabel,
+    },
+    transcript::{Hashable, Transcript, TranscriptField, TranscriptHash},
     utils::helpers::{ProcessedSerdeObject, SerdeFormat},
 };
+
+/// The [dummy scheme](self). Its parameters are the `k` they were generated
+/// for, and its verifier takes no parameters.
+#[derive(Clone, Debug)]
+pub struct DummyPCS;
+
+/// The verification guard of the [dummy scheme](self), which always passes.
+#[derive(Debug)]
+pub struct DummyGuard;
+
+impl Guard<()> for DummyGuard {
+    fn verify(self, _params: &()) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+impl<F: PrimeField> PolynomialCommitmentScheme<F> for DummyPCS {
+    type Parameters = u32;
+    type VerifierParameters = ();
+    type Commitment = DummyCommitment;
+    type VerificationGuard = DummyGuard;
+
+    fn gen_params(k: u32) -> u32 {
+        k
+    }
+
+    fn max_k(params: &u32) -> u32 {
+        *params
+    }
+
+    fn get_verifier_params(_params: &u32) {}
+
+    fn commit_many<B: PolynomialRepresentation>(
+        _params: &u32,
+        polynomials: &[&Polynomial<F, B>],
+        labels: &[PolynomialLabel],
+    ) -> DummyCommitment {
+        assert_eq!(
+            polynomials.len(),
+            labels.len(),
+            "polynomials and labels must have the same length"
+        );
+        PolynomialLabel::assert_distinct(labels);
+        DummyCommitment(labels.to_vec())
+    }
+
+    fn read_commitment<T>(
+        _transcript: &mut T,
+        labels: &[PolynomialLabel],
+    ) -> io::Result<DummyCommitment>
+    where
+        DummyCommitment: Hashable<T::Hash>,
+        T: Transcript,
+    {
+        PolynomialLabel::assert_distinct(labels);
+        Ok(DummyCommitment(labels.to_vec()))
+    }
+
+    fn write_commitment<T>(_transcript: &mut T, _commitment: &DummyCommitment) -> io::Result<()>
+    where
+        DummyCommitment: Hashable<T::Hash>,
+        T: Transcript,
+    {
+        Ok(())
+    }
+
+    fn deserialize_commitment<R: Read>(
+        _reader: &mut R,
+        _format: SerdeFormat,
+        labels: &[PolynomialLabel],
+    ) -> io::Result<DummyCommitment> {
+        PolynomialLabel::assert_distinct(labels);
+        Ok(DummyCommitment(labels.to_vec()))
+    }
+
+    fn multi_open<T>(
+        _params: &u32,
+        _queries: &[ProverQuery<F>],
+        _transcript: &mut T,
+    ) -> Result<(), Error>
+    where
+        F: TranscriptField<T::Hash> + Hash + Ord,
+        DummyCommitment: Hashable<T::Hash>,
+        T: Transcript,
+    {
+        Ok(())
+    }
+
+    fn commitment_labels(commitment: &DummyCommitment) -> Vec<PolynomialLabel> {
+        commitment.0.clone()
+    }
+
+    fn multi_prepare<'com, T>(
+        _queries: &[VerifierQuery<'com, F, Self>],
+        transcript: &mut T,
+    ) -> Result<DummyGuard, Error>
+    where
+        F: TranscriptField<T::Hash> + Hash + Ord,
+        DummyCommitment: Hashable<T::Hash> + 'com,
+        T: Transcript,
+    {
+        transcript.assert_empty().map_err(|_| Error::OpeningError)?;
+        Ok(DummyGuard)
+    }
+}
 
 /// A commitment of the [dummy scheme](self): the labels of the committed
 /// polynomials and nothing else.
