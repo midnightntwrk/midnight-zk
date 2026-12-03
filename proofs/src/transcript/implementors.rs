@@ -4,7 +4,10 @@ use blake2b_simd::{Params, State as Blake2bState};
 use ff::{FromUniformBytes, PrimeField};
 use group::GroupEncoding;
 #[cfg(feature = "dev-curves")]
-use midnight_curves::bn256::{Fr, G1};
+use midnight_curves::{
+    bn256::{Fr, G1},
+    goldilocks::Goldilocks,
+};
 
 use crate::transcript::{
     BLAKE2B_PREFIX_CHALLENGE, BLAKE2B_PREFIX_COMMON, Hashable, Sampleable, TranscriptHash,
@@ -194,5 +197,31 @@ impl Sampleable<Blake2b256> for midnight_curves::Fq {
         let mut bytes = [0u8; 64];
         bytes[..32].copy_from_slice(&hash_output);
         midnight_curves::Fq::from_uniform_bytes(&bytes)
+    }
+}
+
+#[cfg(feature = "dev-curves")]
+impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for Goldilocks {
+    fn to_input(&self) -> Vec<u8> {
+        self.to_repr().to_vec()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        self.to_repr().to_vec()
+    }
+
+    fn read(buffer: &mut impl Read) -> io::Result<Self> {
+        let mut bytes = <Self as PrimeField>::Repr::default();
+        buffer.read_exact(bytes.as_mut())?;
+        Option::from(Self::from_repr(bytes))
+            .ok_or_else(|| io::Error::other("Invalid Goldilocks encoding in proof"))
+    }
+}
+
+#[cfg(feature = "dev-curves")]
+impl Sampleable<Blake2bState> for Goldilocks {
+    fn sample(hash_output: Vec<u8>) -> Self {
+        let bytes: [u8; 64] = hash_output.try_into().expect("Blake2b output is not 64 bytes");
+        Goldilocks::from_uniform_bytes(&bytes)
     }
 }
