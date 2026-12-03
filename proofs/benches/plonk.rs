@@ -12,13 +12,11 @@ use midnight_proofs::{
     plonk::*,
     poly::{
         Rotation,
-        commitment::Guard,
-        kzg::{
-            KZGCommitmentScheme,
-            params::{ParamsKZG, ParamsVerifierKZG},
-        },
+        commitment::{Guard, PolynomialCommitmentScheme},
+        fflonk::Fflonk,
+        kzg::KZGCommitmentScheme,
     },
-    transcript::{CircuitTranscript, Transcript},
+    transcript::{CircuitTranscript, Hashable, Transcript},
     utils::rational::Rational,
 };
 use rand_core::OsRng;
@@ -253,13 +251,10 @@ fn criterion_benchmark(c: &mut Criterion) {
         }
     }
 
-    fn keygen(
+    fn keygen<PCS: PolynomialCommitmentScheme<Scalar>>(
         k: u32,
-    ) -> (
-        ParamsKZG<Bls12>,
-        ProvingKey<Scalar, KZGCommitmentScheme<Bls12>>,
-    ) {
-        let params: ParamsKZG<Bls12> = ParamsKZG::unsafe_setup(k, OsRng);
+    ) -> (PCS::Parameters, ProvingKey<Scalar, PCS>) {
+        let params = PCS::gen_params(k);
         let empty_circuit: MyCircuit<Scalar> = MyCircuit {
             a: Value::unknown(),
             k,
@@ -269,11 +264,10 @@ fn criterion_benchmark(c: &mut Criterion) {
         (params, pk)
     }
 
-    fn prover(
-        k: u32,
-        params: &ParamsKZG<Bls12>,
-        pk: &ProvingKey<Scalar, KZGCommitmentScheme<Bls12>>,
-    ) -> Vec<u8> {
+    fn prover<PCS>(k: u32, params: &PCS::Parameters, pk: &ProvingKey<Scalar, PCS>) -> Vec<u8>
+    where
+        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+    {
         let rng = OsRng;
 
         let circuit: MyCircuit<Scalar> = MyCircuit {
@@ -283,7 +277,7 @@ fn criterion_benchmark(c: &mut Criterion) {
 
         let mut transcript: CircuitTranscript<Blake2bState> = CircuitTranscript::init();
 
-        create_proof::<Scalar, KZGCommitmentScheme<Bls12>, _, _>(
+        create_proof::<Scalar, PCS, _, _>(
             params,
             pk,
             &circuit,
@@ -297,15 +291,14 @@ fn criterion_benchmark(c: &mut Criterion) {
         transcript.finalize()
     }
 
-    fn verifier(
-        params: &ParamsVerifierKZG<Bls12>,
-        vk: &VerifyingKey<Scalar, KZGCommitmentScheme<Bls12>>,
-        proof: &[u8],
-    ) {
+    fn verifier<PCS>(params: &PCS::VerifierParameters, vk: &VerifyingKey<Scalar, PCS>, proof: &[u8])
+    where
+        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+    {
         let mut transcript: CircuitTranscript<Blake2bState> =
             CircuitTranscript::init_from_bytes(proof);
         assert!(
-            prepare::<Scalar, KZGCommitmentScheme<Bls12>, _>(
+            prepare::<Scalar, PCS, _>(
                 vk,
                 #[cfg(feature = "committed-instances")]
                 &[],
@@ -318,46 +311,57 @@ fn criterion_benchmark(c: &mut Criterion) {
         );
     }
 
-    let k_range = 8..=16;
+    fn bench_scheme<PCS>(c: &mut Criterion, name: &str)
+    where
+        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+    {
+        let k_range = 8..=16;
 
-    let mut keygen_group = c.benchmark_group("plonk-keygen");
-    keygen_group.sample_size(10);
-    for k in k_range.clone() {
-        keygen_group.bench_with_input(BenchmarkId::from_parameter(k), &k, |b, &k| {
-            b.iter(|| keygen(k));
-        });
+        let mut keygen_group = c.benchmark_group("plonk-keygen");
+        keygen_group.sample_size(10);
+        for k in k_range.clone() {
+            keygen_group.bench_with_input(BenchmarkId::new(name, k), &k, |b, &k| {
+                b.iter(|| keygen::<PCS>(k));
+            });
+        }
+        keygen_group.finish();
+
+        let mut prover_group = c.benchmark_group("plonk-prover");
+        prover_group.sample_size(10);
+        for k in k_range.clone() {
+            let (params, pk) = keygen::<PCS>(k);
+
+            prover_group.bench_with_input(
+                BenchmarkId::new(name, k),
+                &(k, &params, &pk),
+                |b, &(k, params, pk)| {
+                    b.iter(|| prover(k, params, pk));
+                },
+            );
+        }
+        prover_group.finish();
+
+        let mut verifier_group = c.benchmark_group("plonk-verifier");
+        for k in k_range {
+            let (params, pk) = keygen::<PCS>(k);
+            let proof = prover(k, &params, &pk);
+            let verifier_params = PCS::get_verifier_params(&params);
+
+            verifier_group.bench_with_input(
+                BenchmarkId::new(name, k),
+                &(&verifier_params, pk.get_vk(), &proof[..]),
+                |b, &(params, vk, proof)| {
+                    b.iter(|| verifier(params, vk, proof));
+                },
+            );
+        }
+        verifier_group.finish();
     }
-    keygen_group.finish();
 
-    let mut prover_group = c.benchmark_group("plonk-prover");
-    prover_group.sample_size(10);
-    for k in k_range.clone() {
-        let (params, pk) = keygen(k);
-
-        prover_group.bench_with_input(
-            BenchmarkId::from_parameter(k),
-            &(k, &params, &pk),
-            |b, &(k, params, pk)| {
-                b.iter(|| prover(k, params, pk));
-            },
-        );
-    }
-    prover_group.finish();
-
-    let mut verifier_group = c.benchmark_group("plonk-verifier");
-    for k in k_range {
-        let (params, pk) = keygen(k);
-        let proof = prover(k, &params, &pk);
-
-        verifier_group.bench_with_input(
-            BenchmarkId::from_parameter(k),
-            &(&params, pk.get_vk(), &proof[..]),
-            |b, &(params, vk, proof)| {
-                b.iter(|| verifier(&params.verifier_params(), vk, proof));
-            },
-        );
-    }
-    verifier_group.finish();
+    bench_scheme::<KZGCommitmentScheme<Bls12>>(c, "KZG");
+    bench_scheme::<Fflonk<KZGCommitmentScheme<Bls12>, 2>>(c, "fflonk-2");
+    #[cfg(feature = "dummy-pcs")]
+    bench_scheme::<midnight_proofs::poly::dummy::DummyPCS>(c, "dummy");
 }
 
 criterion_group!(benches, criterion_benchmark);
