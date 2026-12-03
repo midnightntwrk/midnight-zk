@@ -461,13 +461,20 @@ where
                         params,
                         &pk.fft_domain,
                         nu_poly.clone(),
+                        pk.vk.cs.quotient_limb_blinders(),
                         &mut t,
                     );
                 },
                 criterion::BatchSize::SmallInput,
             )
         });
-        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript)?
+        compute_h_poly::<F, PCS, T>(
+            params,
+            &pk.fft_domain,
+            nu_poly,
+            pk.vk.cs.quotient_limb_blinders(),
+            transcript,
+        )?
     };
 
     let ProverTrace {

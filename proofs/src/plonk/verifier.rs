@@ -6,7 +6,7 @@ use std::{
 use ff::Field;
 use midnight_curves::ff_ext::WithExtension;
 
-use super::{Error, QUOTIENT_LIMB_BLINDERS, VerifyingKey};
+use super::{Error, VerifyingKey};
 use crate::{
     plonk::{ProofField, argument, evaluate_identities, traces::VerifierTrace},
     poly::{PolynomialLabel, Rotation, VerifierQuery, commitment::PolynomialCommitmentScheme},
@@ -138,7 +138,7 @@ where
     // satisfied with high probability.
     let x: F::Ext = PCS::squeeze_evaluation_point(transcript);
 
-    let s = QUOTIENT_LIMB_BLINDERS as u64;
+    let s = vk.cs.quotient_limb_blinders() as u64;
     let splitting_factor = x.pow_vartime([vk.n() - s]);
     let xn = splitting_factor * x.pow_vartime([s]);
 

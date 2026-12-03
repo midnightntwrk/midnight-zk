@@ -6,7 +6,7 @@
 //! [plonk]: https://eprint.iacr.org/2019/953
 
 use blake2b_simd::Params as Blake2bParams;
-use midnight_curves::ff_ext::WithExtension;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 
 use crate::{
     plonk::permutation::expressions,
@@ -142,8 +142,9 @@ where
     pub fn read_from_cs<R: io::Read>(
         reader: &mut R,
         format: SerdeFormat,
-        cs: ConstraintSystem<F>,
+        mut cs: ConstraintSystem<F>,
     ) -> io::Result<Self> {
+        cs.ext_degree = F::Ext::DEGREE;
         let mut version_byte = [0u8; 1];
         reader.read_exact(&mut version_byte)?;
         if VERSION != version_byte[0] {
@@ -205,7 +206,8 @@ impl<F: WithSmallOrderMulGroup<3> + WithExtension, PCS: PolynomialCommitmentSche
     for VerifyingKey<F, PCS>
 {
     fn default() -> Self {
-        let cs = ConstraintSystem::default();
+        let mut cs = ConstraintSystem::default();
+        cs.ext_degree = F::Ext::DEGREE;
         let cs_degree = cs.degree();
         VerifyingKey {
             domain: EvaluationDomain::new(cs_degree as u32, 1),

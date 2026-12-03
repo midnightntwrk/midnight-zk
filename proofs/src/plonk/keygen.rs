@@ -2,8 +2,8 @@
 
 use std::ops::Range;
 
-use ff::{Field, PrimeField, WithSmallOrderMulGroup};
-use midnight_curves::ff_ext::WithExtension;
+use ff::{Field, WithSmallOrderMulGroup};
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 
 use super::{
     Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
@@ -34,10 +34,11 @@ pub(crate) fn create_domain<F, ConcreteCircuit>(
     ConcreteCircuit::Config,
 )
 where
-    F: WithSmallOrderMulGroup<3>,
+    F: WithSmallOrderMulGroup<3> + WithExtension,
     ConcreteCircuit: Circuit<F>,
 {
     let mut cs = ConstraintSystem::default();
+    cs.ext_degree = F::Ext::DEGREE;
     #[cfg(feature = "circuit-params")]
     let config = ConcreteCircuit::configure_with_params(&mut cs, params);
     #[cfg(not(feature = "circuit-params"))]
@@ -197,8 +198,8 @@ impl<F: Field> Assignment<F> for Assembly<F> {
 }
 
 /// Compute the minimal `k` to compute a circuit.
-pub fn k_from_circuit<F: Ord + Field + PrimeField, C: Circuit<F>>(circuit: &C) -> u32 {
-    cost_model_options(circuit, 0).min_k
+pub fn k_from_circuit<F: Ord + WithExtension, C: Circuit<F>>(circuit: &C) -> u32 {
+    cost_model_options(circuit, 0, F::Ext::DEGREE).min_k
 }
 
 /// Generates a `VerifyingKey` from a `Circuit` instance.
@@ -298,6 +299,7 @@ where
     let config = ConcreteCircuit::configure_with_params(&mut cs, circuit.params());
     #[cfg(not(feature = "circuit-params"))]
     let config = ConcreteCircuit::configure(&mut cs);
+    cs.ext_degree = F::Ext::DEGREE;
 
     let cs = cs;
 

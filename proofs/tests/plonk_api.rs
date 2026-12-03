@@ -578,6 +578,8 @@ fn plonk_api() {
     {
         use midnight_curves::goldilocks::Goldilocks;
         use midnight_proofs::poly::dummy::DummyPCS;
+        // Challenges in a quadratic extension double the blinding rows.
+        const K: u32 = 6;
         bad_keys!(Goldilocks, DummyPCS);
 
         let mut params = <DummyPCS as PolynomialCommitmentScheme<Goldilocks>>::gen_params(K);

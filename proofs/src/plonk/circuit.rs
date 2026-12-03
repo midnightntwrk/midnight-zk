@@ -21,7 +21,9 @@ use crate::{
     utils::rational::Rational,
 };
 
-/// The number of random coefficients for each quotient limb.
+/// The number of random coefficients for each quotient limb, for proofs whose
+/// challenges are in the base field; see
+/// [`ConstraintSystem::quotient_limb_blinders`].
 pub const QUOTIENT_LIMB_BLINDERS: usize = 3;
 
 /// A column type
@@ -1556,6 +1558,10 @@ pub struct ConstraintSystem<F: Field> {
     pub(crate) constants: Vec<Column<Fixed>>,
 
     pub(crate) minimum_degree: Option<usize>,
+
+    // The degree of the extension of the field the proofs draw their
+    // challenges from, 1 unless set by the prover or verifier.
+    pub(crate) ext_degree: usize,
 }
 
 /// Represents the minimal parameters that determine a `ConstraintSystem`.
@@ -1643,6 +1649,7 @@ impl<F: Field> Default for ConstraintSystem<F> {
             general_column_annotations: HashMap::new(),
             constants: vec![],
             minimum_degree: None,
+            ext_degree: 1,
         }
     }
 }
@@ -2205,10 +2212,20 @@ impl<F: Field> ConstraintSystem<F> {
         // Add +1 as a defense against off-by-one errors, and +1 as a security margin.
         let factors = factors + 2;
 
+        // An evaluation at a point of the extension reveals one base-field
+        // value per coordinate.
+        let factors = factors * self.ext_degree;
+
         if factors > i32::MAX as usize {
             panic!("Number of blinding factors overflowed max expected value");
         }
         factors
+    }
+
+    /// The number of random coefficients for each quotient limb:
+    /// [`QUOTIENT_LIMB_BLINDERS`] per coordinate of the challenge field.
+    pub fn quotient_limb_blinders(&self) -> usize {
+        QUOTIENT_LIMB_BLINDERS * self.ext_degree
     }
 
     /// Returns the minimum necessary rows that need to exist in order to
@@ -2224,12 +2241,13 @@ impl<F: Field> ConstraintSystem<F> {
 
         // The quotient h(X) has d(n - 1) coefficients, where d = degree - 1,
         // and is split into d + 1 limbs of n - S coefficients each, with
-        // S = QUOTIENT_LIMB_BLINDERS. The limbs can hold all of h(X) iff
+        // S = self.quotient_limb_blinders(). The limbs can hold all of h(X) iff
         // (d + 1)(n - S) >= d(n - 1),
         // that is, iff
         // n >= d(S - 1) + S.
         let d = self.degree() - 1;
-        let quotient_rows = d * (QUOTIENT_LIMB_BLINDERS - 1) + QUOTIENT_LIMB_BLINDERS;
+        let s = self.quotient_limb_blinders();
+        let quotient_rows = d * (s - 1) + s;
 
         rows.max(quotient_rows)
     }

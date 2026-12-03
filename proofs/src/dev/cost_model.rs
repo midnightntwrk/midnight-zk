@@ -215,7 +215,7 @@ pub fn circuit_model_with<F: Ord + Field + PrimeField>(
     nb_committed_instances: usize,
     commit: impl Fn(usize) -> usize,
 ) -> CircuitModel {
-    let o = cost_model_options(circuit, nb_committed_instances);
+    let o = cost_model_options(circuit, nb_committed_instances, 1);
     let scalar = (F::NUM_BITS as usize).div_ceil(8);
     let nb_quotient_limbs = o.max_degree;
 
@@ -323,14 +323,17 @@ pub const COST_MEASURE_START: &str = "__cost_model_measure_start__";
 /// See [`COST_MEASURE_START`].
 pub const COST_MEASURE_END: &str = "__cost_model_measure_end__";
 
-/// Given a circuit, this function returns [CostOptions]. If no upper bound for
-/// `k` is provided, we iterate until a valid `k` is found (this might delay the
-/// computation).
+/// Given a circuit, this function returns [CostOptions], for proofs whose
+/// challenges are in an extension of degree `ext_degree` of `F`. If no upper
+/// bound for `k` is provided, we iterate until a valid `k` is found (this might
+/// delay the computation).
 pub(crate) fn cost_model_options<F: Ord + Field + PrimeField, C: Circuit<F>>(
     circuit: &C,
     nb_committed_instances: usize,
+    ext_degree: usize,
 ) -> CostOptions {
-    let prover = DevAssembly::run(circuit).unwrap();
+    let mut prover = DevAssembly::run(circuit).unwrap();
+    prover.cs.ext_degree = ext_degree;
 
     let cs = prover.cs;
 
@@ -982,7 +985,7 @@ mod tests {
                     {
                         const NB_PI: usize = $nb_pi;
                         let circuit = StandardPlonk::<NB_PI>(Fq::from(random_byte[0] as u64));
-                        let cost_model = cost_model_options(&circuit, 0);
+                        let cost_model = cost_model_options(&circuit, 0, 1);
 
                         // nb of unusable rows for this circuit is 8.
                         let pi_k = (NB_PI + 8).next_power_of_two().ilog2();

@@ -17,7 +17,7 @@ use super::{
     Error, ProvingKey,
     circuit::{
         Advice, Any, Assignment, Circuit, Column, ConstraintSystem, Fixed, FloorPlanner, Instance,
-        QUOTIENT_LIMB_BLINDERS, Selector,
+        Selector,
     },
     logup,
 };
@@ -291,8 +291,13 @@ where
 
     // Construct the quotient polynomial h(X) = nu(X)/(X^n-1), split it into limbs,
     // and commit to the limbs as one group
-    let quotient_committed =
-        compute_h_poly::<F, PCS, T>(params, &pk.fft_domain, nu_poly, transcript)?;
+    let quotient_committed = compute_h_poly::<F, PCS, T>(
+        params,
+        &pk.fft_domain,
+        nu_poly,
+        pk.vk.cs.quotient_limb_blinders(),
+        transcript,
+    )?;
 
     let ProverTrace {
         instance_polys,
@@ -581,7 +586,7 @@ pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<
 /// base-field coordinates, labeled as given by [`argument::coordinates`].
 ///
 /// `h(X)` is split into `d + 1` limbs `h_k(X)` of `n - S` coefficients, with
-/// `d = quotient_poly_degree`, `S = QUOTIENT_LIMB_BLINDERS` and
+/// `d = quotient_poly_degree`, `S = quotient_limb_blinders` and
 /// `h(X) = Σ_k X^{k(n-S)} h_k(X)`, so that each can be committed with an SRS of
 /// size `n` after `S` terms for blinding. The blinded limbs are committed to as
 /// one group, labeled `QuotientPiece(0)`, `QuotientPiece(1)`, ..., which is
@@ -594,6 +599,7 @@ pub(crate) fn compute_h_poly<F, PCS, T>(
     params: &PCS::Parameters,
     fft_domain: &FftDomain<F>,
     nu_poly: Polynomial<F::Ext, ExtendedLagrangeCoeff>,
+    quotient_limb_blinders: usize,
     transcript: &mut T,
 ) -> Result<argument::prover::Committed<F, Coeff>, Error>
 where
@@ -624,7 +630,7 @@ where
         // Split h(X) up into limbs and add inter-limb blinding so that
         // individual limb commitments and evaluations do not leak information
         // about h(X).
-        let limb_len = domain.n as usize - QUOTIENT_LIMB_BLINDERS;
+        let limb_len = domain.n as usize - quotient_limb_blinders;
         let nb_limbs = domain.get_quotient_poly_degree() + 1;
         assert!(
             nb_limbs * limb_len >= h_poly.len(),
@@ -634,7 +640,7 @@ where
         let mut limbs = h_poly.chunks_exact(limb_len).map(|v| v.to_vec()).collect::<Vec<_>>();
         drop(h_poly);
 
-        blind_quotient_limbs(&mut limbs);
+        blind_quotient_limbs(&mut limbs, quotient_limb_blinders);
 
         for (i, limb) in limbs.into_iter().enumerate() {
             let label =
@@ -676,24 +682,23 @@ pub(crate) fn insert_coordinates<F: WithExtension>(
 }
 
 /// Blinds the limbs `h_k(X)` of `h(X) = Σ_k X^{k(n-S)} h_k(X)`, of `n - S`
-/// coefficients each, `S = QUOTIENT_LIMB_BLINDERS`, without changing `h(X)`:
-/// each boundary between two limbs gets `S` random `t_0, ..., t_{S-1}`, added
-/// as `Σ_i t_i X^{n-S+i}` to the lower limb and subtracted as `Σ_i t_i X^i`
-/// from the upper one. The last limb is padded with `S` zeros.
-fn blind_quotient_limbs<F: PrimeField>(quotient_limbs: &mut [Vec<F>]) {
-    const S: usize = QUOTIENT_LIMB_BLINDERS;
+/// coefficients each, without changing `h(X)`: each boundary between two limbs
+/// gets `S` random `t_0, ..., t_{S-1}`, added as `Σ_i t_i X^{n-S+i}` to the
+/// lower limb and subtracted as `Σ_i t_i X^i` from the upper one. The last limb
+/// is padded with `S` zeros.
+fn blind_quotient_limbs<F: PrimeField>(quotient_limbs: &mut [Vec<F>], s: usize) {
     let nr_limbs = quotient_limbs.len();
     assert!(nr_limbs >= 2);
 
     for i in 1..nr_limbs {
-        let ts: [F; S] = std::array::from_fn(|_| F::random(OsRng));
-        quotient_limbs[i - 1].extend(ts);
+        let ts: Vec<F> = (0..s).map(|_| F::random(OsRng)).collect();
+        quotient_limbs[i - 1].extend(&ts);
         for (coeff, t) in quotient_limbs[i].iter_mut().zip(ts) {
             *coeff -= t;
         }
     }
 
-    quotient_limbs[nr_limbs - 1].extend([F::ZERO; S]);
+    quotient_limbs[nr_limbs - 1].extend(vec![F::ZERO; s]);
 }
 
 pub(super) fn write_instance_evals_to_transcript<F, PCS, T>(
