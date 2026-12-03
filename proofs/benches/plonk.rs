@@ -251,11 +251,11 @@ fn criterion_benchmark(c: &mut Criterion) {
         }
     }
 
-    fn keygen<PCS: PolynomialCommitmentScheme<Scalar>>(
+    fn keygen<F: ProofField<Blake2bState>, PCS: PolynomialCommitmentScheme<F>>(
         k: u32,
         params: &PCS::Parameters,
-    ) -> ProvingKey<Scalar, PCS> {
-        let empty_circuit: MyCircuit<Scalar> = MyCircuit {
+    ) -> ProvingKey<F, PCS> {
+        let empty_circuit: MyCircuit<F> = MyCircuit {
             a: Value::unknown(),
             k,
         };
@@ -263,20 +263,21 @@ fn criterion_benchmark(c: &mut Criterion) {
         keygen_pk(vk, &empty_circuit).expect("keygen_pk should not fail")
     }
 
-    fn prover<PCS>(k: u32, params: &PCS::Parameters, pk: &ProvingKey<Scalar, PCS>) -> Vec<u8>
+    fn prover<F, PCS>(k: u32, params: &PCS::Parameters, pk: &ProvingKey<F, PCS>) -> Vec<u8>
     where
-        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+        F: ProofField<Blake2bState>,
+        PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<Blake2bState>>,
     {
         let rng = OsRng;
 
-        let circuit: MyCircuit<Scalar> = MyCircuit {
-            a: Value::known(Scalar::random(rng)),
+        let circuit: MyCircuit<F> = MyCircuit {
+            a: Value::known(F::random(rng)),
             k,
         };
 
         let mut transcript: CircuitTranscript<Blake2bState> = CircuitTranscript::init();
 
-        create_proof::<Scalar, PCS, _, _>(
+        create_proof::<F, PCS, _, _>(
             params,
             pk,
             &circuit,
@@ -290,14 +291,15 @@ fn criterion_benchmark(c: &mut Criterion) {
         transcript.finalize()
     }
 
-    fn verifier<PCS>(params: &PCS::VerifierParameters, vk: &VerifyingKey<Scalar, PCS>, proof: &[u8])
+    fn verifier<F, PCS>(params: &PCS::VerifierParameters, vk: &VerifyingKey<F, PCS>, proof: &[u8])
     where
-        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+        F: ProofField<Blake2bState>,
+        PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<Blake2bState>>,
     {
         let mut transcript: CircuitTranscript<Blake2bState> =
             CircuitTranscript::init_from_bytes(proof);
         assert!(
-            prepare::<Scalar, PCS, _>(
+            prepare::<F, PCS, _>(
                 vk,
                 #[cfg(feature = "committed-instances")]
                 &[],
@@ -310,9 +312,10 @@ fn criterion_benchmark(c: &mut Criterion) {
         );
     }
 
-    fn bench_scheme<PCS>(c: &mut Criterion, name: &str)
+    fn bench_scheme<F, PCS>(c: &mut Criterion, name: &str)
     where
-        PCS: PolynomialCommitmentScheme<Scalar, Commitment: Hashable<Blake2bState>>,
+        F: ProofField<Blake2bState>,
+        PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<Blake2bState>>,
     {
         let k_range = 8..=16;
 
@@ -321,7 +324,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         for k in k_range.clone() {
             let params = PCS::gen_params(k);
             keygen_group.bench_with_input(BenchmarkId::new(name, k), &k, |b, &k| {
-                b.iter(|| keygen::<PCS>(k, &params));
+                b.iter(|| keygen::<F, PCS>(k, &params));
             });
         }
         keygen_group.finish();
@@ -330,7 +333,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         prover_group.sample_size(10);
         for k in k_range.clone() {
             let params = PCS::gen_params(k);
-            let pk = keygen::<PCS>(k, &params);
+            let pk = keygen::<F, PCS>(k, &params);
 
             prover_group.bench_with_input(
                 BenchmarkId::new(name, k),
@@ -345,7 +348,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         let mut verifier_group = c.benchmark_group("plonk-verifier");
         for k in k_range {
             let params = PCS::gen_params(k);
-            let pk = keygen::<PCS>(k, &params);
+            let pk = keygen::<F, PCS>(k, &params);
             let proof = prover(k, &params, &pk);
             let verifier_params = PCS::get_verifier_params(&params);
 
@@ -360,10 +363,15 @@ fn criterion_benchmark(c: &mut Criterion) {
         verifier_group.finish();
     }
 
-    bench_scheme::<KZGCommitmentScheme<Bls12>>(c, "KZG");
-    bench_scheme::<Fflonk<KZGCommitmentScheme<Bls12>, 2>>(c, "fflonk-2");
+    bench_scheme::<Scalar, KZGCommitmentScheme<Bls12>>(c, "KZG");
+    bench_scheme::<Scalar, Fflonk<KZGCommitmentScheme<Bls12>, 2>>(c, "fflonk-2");
     #[cfg(feature = "dummy-pcs")]
-    bench_scheme::<midnight_proofs::poly::dummy::DummyPCS>(c, "dummy");
+    bench_scheme::<Scalar, midnight_proofs::poly::dummy::DummyPCS>(c, "dummy");
+    #[cfg(all(feature = "dummy-pcs", feature = "dev-curves"))]
+    bench_scheme::<midnight_curves::goldilocks::Goldilocks, midnight_proofs::poly::dummy::DummyPCS>(
+        c,
+        "dummy-goldilocks",
+    );
 }
 
 criterion_group!(benches, criterion_benchmark);
