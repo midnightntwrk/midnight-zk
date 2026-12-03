@@ -189,7 +189,7 @@ where
     let mut phase2_polys_map: BTreeMap<PolynomialLabel, Polynomial<F, LagrangeCoeff>> =
         BTreeMap::new();
 
-    let perm_z_polys = pk.vk.cs.permutation.compute_z_polys::<F, PCS>(
+    let perm_z_polys = pk.vk.cs.permutation.compute_z_polys::<F, PCS, _>(
         pk,
         phase1_committed.polys_of(&advice_labels),
         &pk.fixed_values,

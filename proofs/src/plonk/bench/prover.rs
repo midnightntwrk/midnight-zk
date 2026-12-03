@@ -233,7 +233,7 @@ where
 
     // Compute the permutation accumulators.
     let compute_perm_z_polys = |perm_blindings: Vec<Vec<F>>| {
-        pk.vk.cs.permutation.compute_z_polys::<F, PCS>(
+        pk.vk.cs.permutation.compute_z_polys::<F, PCS, _>(
             pk,
             phase1_committed.polys_of(&advice_labels),
             &pk.fixed_values,

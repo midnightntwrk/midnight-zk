@@ -20,10 +20,10 @@
 //!   iterates over columns
 //! - **Accumulator `Z(X)`**: Running sum of log-derivative differences
 
-use std::{hash::Hash, iter};
+use std::{hash::Hash, iter, marker::PhantomData};
 
 use ff::{BatchInvert, PrimeField};
-use midnight_curves::ff_ext::WithExtension;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
@@ -51,10 +51,10 @@ pub(crate) struct ComputedMultiplicities<F: PrimeField> {
 
 /// Intermediate result from logderivative computation, before transcript
 /// write and FFT conversion to coefficient form.
-pub(crate) struct ComputedLogderivative<F: PrimeField> {
+pub(crate) struct ComputedLogderivative<E> {
     pub(crate) argument_index: usize,
-    pub(crate) helper_polys_lagrange: Vec<Vec<F>>,
-    pub(crate) aggregator_poly: Polynomial<F, LagrangeCoeff>,
+    pub(crate) helper_polys_lagrange: Vec<Vec<E>>,
+    pub(crate) aggregator_poly: Polynomial<E, LagrangeCoeff>,
 }
 
 impl<F: PrimeField + Hash> ChunkedArgument<F> {
@@ -142,16 +142,17 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
     /// `blinding_values` must contain exactly `blinding_factors` random field
     /// elements. They are provided externally so the caller can pre-generate
     /// them from `&mut rng` and then invoke multiple lookups in parallel.
-    pub(crate) fn compute_logderivative<PCS>(
+    pub(crate) fn compute_logderivative<PCS, E>(
         self,
         pk: &ProvingKey<F, PCS>,
-        theta: F,
-        beta: F,
-        blinding_values: Vec<F>,
-    ) -> Result<ComputedLogderivative<F>, Error>
+        theta: E,
+        beta: E,
+        blinding_values: Vec<E>,
+    ) -> Result<ComputedLogderivative<E>, Error>
     where
         F: WithExtension,
         PCS: PolynomialCommitmentScheme<F>,
+        E: ExtensionField<F>,
     {
         let blinding_factors = pk.vk.cs.blinding_factors();
         assert_eq!(blinding_values.len(), blinding_factors);
@@ -159,10 +160,18 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
         let n = domain.n as usize;
 
         let compress = |evals: &[Polynomial<F, LagrangeCoeff>]| {
-            evals.iter().fold(domain.empty_lagrange(), |acc, eval| acc * theta + eval)
+            let mut compressed = vec![E::ZERO; n];
+            for eval in evals {
+                parallelize(&mut compressed, |compressed, start| {
+                    for (c, v) in compressed.iter_mut().zip(eval[start..].iter()) {
+                        *c = *c * theta + E::from(*v);
+                    }
+                });
+            }
+            compressed
         };
         let compressed_table_expression = compress(&self.table_evals);
-        let chunked_compressed_inputs: Vec<Vec<Polynomial<F, LagrangeCoeff>>> = self
+        let chunked_compressed_inputs: Vec<Vec<Vec<E>>> = self
             .chunked_input_evals
             .par_iter()
             .map(|chunk| chunk.iter().map(|evals| compress(evals)).collect())
@@ -171,11 +180,11 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
         // We need to compute the helper polynomial, for which we need to do batch
         // inversion for the table.
         // T(X) = 1 / (t(X) + beta)
-        let mut table_denoms = vec![F::ZERO; n];
+        let mut table_denoms = vec![E::ZERO; n];
         parallelize(&mut table_denoms, |input, start| {
             for (i, input) in input.iter_mut().enumerate() {
                 let i = i + start;
-                *input = beta + compressed_table_expression.values[i];
+                *input = beta + compressed_table_expression[i];
             }
         });
         table_denoms.iter_mut().batch_invert();
@@ -183,19 +192,19 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
         // F(X) = 1 / (f(X) + beta)
         // Invert each column independently in parallel, then sum across columns
         // to form the helper polynomial Σⱼ 1/(fⱼ(X) + β).
-        let helper_polys_lagrange: Vec<Vec<F>> = chunked_compressed_inputs
+        let helper_polys_lagrange: Vec<Vec<E>> = chunked_compressed_inputs
             .par_iter()
             .map(|compressed_inputs| {
-                let inverted_columns: Vec<Vec<F>> = compressed_inputs
+                let inverted_columns: Vec<Vec<E>> = compressed_inputs
                     .par_iter()
                     .map(|col| {
-                        let mut denoms: Vec<F> = col.iter().map(|v| beta + v).collect();
+                        let mut denoms: Vec<E> = col.iter().map(|v| beta + v).collect();
                         denoms.iter_mut().batch_invert();
                         denoms
                     })
                     .collect();
 
-                let mut helper = vec![F::ZERO; n];
+                let mut helper = vec![E::ZERO; n];
                 parallelize(&mut helper, |chunk, start| {
                     for (i, val) in chunk.iter_mut().enumerate() {
                         let row = i + start;
@@ -218,18 +227,18 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
         // t[i], so it lives on table rows — not input rows. Gating m by the
         // selector would incorrectly exclude those table contributions,
         // breaking the logup balance.
-        let mut logderivative_poly = vec![F::ZERO; n];
+        let mut logderivative_poly = vec![E::ZERO; n];
         parallelize(&mut logderivative_poly, |poly, start| {
             for (i, coeff) in poly.iter_mut().enumerate() {
                 let i = i + start;
-                let sum_helpers: F = helper_polys_lagrange.iter().map(|h| h[i]).sum();
-                *coeff = self.selector[i] * sum_helpers - self.multiplicities[i] * table_denoms[i];
+                let sum_helpers: E = helper_polys_lagrange.iter().map(|h| h[i]).sum();
+                *coeff = sum_helpers * self.selector[i] - table_denoms[i] * self.multiplicities[i];
             }
         });
 
-        let aggregator_poly = iter::once(F::ZERO)
+        let aggregator_poly = iter::once(E::ZERO)
             .chain(logderivative_poly)
-            .scan(F::ZERO, |state, cur| {
+            .scan(E::ZERO, |state, cur| {
                 *state += cur;
                 Some(*state)
             })
@@ -238,17 +247,20 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
             .chain(blinding_values)
             .collect::<Vec<_>>();
 
-        let aggregator_poly = pk.vk.domain.lagrange_from_vec(aggregator_poly);
+        let aggregator_poly = Polynomial::<E, LagrangeCoeff> {
+            values: aggregator_poly,
+            _marker: PhantomData,
+        };
 
         #[cfg(debug_assertions)]
         {
             let u = n - (blinding_factors + 1);
 
             // l_0(X) * z(X) = 0
-            assert_eq!(aggregator_poly[0], F::ZERO);
+            assert_eq!(aggregator_poly[0], E::ZERO);
 
             // Running sum must be zero at last active row for LogUp to be sound
-            assert_eq!(aggregator_poly[u], F::ZERO);
+            assert_eq!(aggregator_poly[u], E::ZERO);
         }
 
         Ok(ComputedLogderivative {
