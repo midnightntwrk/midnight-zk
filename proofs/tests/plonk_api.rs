@@ -561,4 +561,16 @@ fn plonk_api() {
     }
     fflonk_roundtrip::<1>();
     fflonk_roundtrip::<2>();
+
+    #[cfg(feature = "dummy-pcs")]
+    {
+        use midnight_proofs::poly::dummy::DummyPCS;
+        bad_keys!(Scalar, DummyPCS);
+
+        let mut params = <DummyPCS as PolynomialCommitmentScheme<Scalar>>::gen_params(K);
+        let pk = keygen::<Scalar, DummyPCS>(&mut params);
+        let proof =
+            create_proof::<Scalar, DummyPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+    }
 }
