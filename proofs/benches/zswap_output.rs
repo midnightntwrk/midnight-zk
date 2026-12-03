@@ -23,10 +23,11 @@ use midnight_proofs::{
         verify_algebraic_constraints,
     },
     poly::{
-        commitment::Guard,
-        kzg::{KZGCommitmentScheme, params::ParamsKZG},
+        commitment::{Guard, PolynomialCommitmentScheme},
+        fflonk::Fflonk,
+        kzg::KZGCommitmentScheme,
     },
-    transcript::{CircuitTranscript, Transcript},
+    transcript::{CircuitTranscript, Hashable, Transcript},
 };
 use midnight_zk_stdlib::{MidnightCircuit, Relation, ZkStdLib, ZkStdLibArch};
 use rand::{Rng, SeedableRng, rngs::OsRng};
@@ -251,17 +252,19 @@ fn sample_zswap_inputs() -> (Vec<F>, MidnightCircuit<'static, ZSwapOutputCircuit
     )
 }
 
-fn bench_zswap_output(c: &mut Criterion) {
+fn bench_zswap_output<PCS>(c: &mut Criterion, name: &str)
+where
+    PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<blake2b_simd::State>>,
+{
     const K: u32 = 14;
-    let srs = ParamsKZG::unsafe_setup(K, OsRng);
+    let srs = PCS::gen_params(K);
 
     let circuit = MidnightCircuit::from_relation(&ZSwapOutputCircuit, Some(K));
-    let vk = keygen_vk_with_k::<_, KZGCommitmentScheme<Bls12>, _>(&srs, &circuit, K)
-        .expect("Failed to generate VK");
+    let vk = keygen_vk_with_k::<_, PCS, _>(&srs, &circuit, K).expect("Failed to generate VK");
     let pk = keygen_pk(vk, &circuit).expect("Failed to generate PK");
     let (instance, circuit) = sample_zswap_inputs();
 
-    let mut group = c.benchmark_group("ZSwap Prover");
+    let mut group = c.benchmark_group(format!("ZSwap Prover ({name})"));
     let mut transcript = CircuitTranscript::<blake2b_simd::State>::init();
     benchmark_create_proof(
         &srs,
@@ -277,7 +280,7 @@ fn bench_zswap_output(c: &mut Criterion) {
 
     group.finish();
 
-    let mut group = c.benchmark_group("ZSwap Verifier");
+    let mut group = c.benchmark_group(format!("ZSwap Verifier ({name})"));
     let transcript =
         CircuitTranscript::<blake2b_simd::State>::init_from_bytes(&transcript.finalize());
     group.bench_function("Parse trace", |b| {
@@ -313,15 +316,22 @@ fn bench_zswap_output(c: &mut Criterion) {
                 verify_algebraic_constraints(pk.get_vk(), trace, &[], &[&[], &instance], &mut t)
                     .unwrap()
             },
-            |guard| guard.verify(&srs.verifier_params()).unwrap(),
+            |guard| guard.verify(&PCS::get_verifier_params(&srs)).unwrap(),
             BatchSize::SmallInput,
         )
     });
 }
 
+fn bench_zswap_output_all(c: &mut Criterion) {
+    bench_zswap_output::<KZGCommitmentScheme<Bls12>>(c, "KZG");
+    bench_zswap_output::<Fflonk<KZGCommitmentScheme<Bls12>, 2>>(c, "fflonk-2");
+    #[cfg(feature = "dummy-pcs")]
+    bench_zswap_output::<midnight_proofs::poly::dummy::DummyPCS>(c, "dummy");
+}
+
 criterion_group!(
     name = benches;
     config = Criterion::default().sample_size(200);
-    targets = bench_zswap_output
+    targets = bench_zswap_output_all
 );
 criterion_main!(benches);
