@@ -573,4 +573,17 @@ fn plonk_api() {
             create_proof::<Scalar, DummyPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
         verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
     }
+
+    #[cfg(all(feature = "dummy-pcs", feature = "dev-curves"))]
+    {
+        use midnight_curves::goldilocks::Goldilocks;
+        use midnight_proofs::poly::dummy::DummyPCS;
+        bad_keys!(Goldilocks, DummyPCS);
+
+        let mut params = <DummyPCS as PolynomialCommitmentScheme<Goldilocks>>::gen_params(K);
+        let pk = keygen::<Goldilocks, DummyPCS>(&mut params);
+        let proof =
+            create_proof::<Goldilocks, DummyPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+    }
 }
