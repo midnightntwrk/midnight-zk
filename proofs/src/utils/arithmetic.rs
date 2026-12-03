@@ -341,10 +341,12 @@ pub fn lagrange_interpolate<F: Field + Ord>(points: &[F], evals: &[F]) -> Vec<F>
 
 use num_bigint::BigUint;
 
-/// Truncates a scalar field element to half its byte size.
+/// Truncates a scalar field element to half its byte size, but to no fewer
+/// than 16 bytes.
 ///
 /// This function reduces a scalar field element `scalar` to half its size by
-/// retaining only the lower half of its little-endian byte representation.
+/// retaining only the lower half of its little-endian byte representation. In a
+/// field of at most 128 bits, `scalar` is returned as is.
 ///
 /// # Note
 /// For cryptographically secure elliptic curves, the scalar field is
@@ -357,7 +359,10 @@ use num_bigint::BigUint;
 /// example, it makes a collision attack feasible with 2^64 memory and ~2^64
 /// operations.
 pub(crate) fn truncate<F: PrimeField>(scalar: F) -> F {
-    let nb_bytes = F::NUM_BITS.div_ceil(8).div_ceil(2) as usize;
+    let nb_bytes = (F::NUM_BITS.div_ceil(8).div_ceil(2) as usize).max(16);
+    if 8 * nb_bytes >= F::NUM_BITS as usize {
+        return scalar;
+    }
     let bytes = scalar.to_repr().as_ref()[..nb_bytes].to_vec();
     let bi = BigUint::from_bytes_le(&bytes);
     F::from_str_vartime(&BigUint::to_string(&bi)).unwrap()
@@ -486,5 +491,25 @@ fn test_eval_interpolant() {
         assert_eq!(sum, eval_polynomial(&poly, x) * vanishing_inv);
         let vanishing: Scalar = points.iter().map(|point| x - point).product();
         assert_eq!(vanishing_inv * vanishing, Scalar::ONE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ff::{Field, PrimeField};
+    use rand_core::OsRng;
+
+    use super::truncate;
+
+    #[test]
+    fn test_truncate() {
+        let x = midnight_curves::Fq::random(OsRng);
+        assert!(truncate(x).to_repr().as_ref()[16..].iter().all(|byte| *byte == 0));
+
+        #[cfg(feature = "dev-curves")]
+        {
+            let x = midnight_curves::goldilocks::Goldilocks::random(OsRng);
+            assert_eq!(truncate(x), x);
+        }
     }
 }
