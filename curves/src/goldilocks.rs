@@ -13,7 +13,10 @@ use ff::{Field, FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
 use rand_core::RngCore;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess, CtOption};
 
-use crate::{ff_ext::Legendre, serde_traits::SerdeObject};
+use crate::{
+    ff_ext::{ExtensionField, Legendre, WithExtension},
+    serde_traits::SerdeObject,
+};
 
 /// The modulus `p = 2^64 - 2^32 + 1`.
 const MODULUS: u64 = 0xffff_ffff_0000_0001;
@@ -236,6 +239,201 @@ impl SerdeObject for Goldilocks {
     }
 }
 
+/// The quadratic extension `F_p[X] / (X^2 - 7)` of [`Goldilocks`], whose
+/// elements `c0 + c1 X` have coordinates `(c0, c1)`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct GoldilocksExt2 {
+    /// The coordinate of `1`.
+    pub c0: Goldilocks,
+    /// The coordinate of `X`.
+    pub c1: Goldilocks,
+}
+
+/// `X^2 = W`, a quadratic non-residue of [`Goldilocks`].
+const W: Goldilocks = Goldilocks(7);
+
+impl GoldilocksExt2 {
+    /// Addition.
+    pub const fn add(&self, rhs: &Self) -> Self {
+        Self {
+            c0: self.c0.add(&rhs.c0),
+            c1: self.c1.add(&rhs.c1),
+        }
+    }
+
+    /// Subtraction.
+    pub const fn sub(&self, rhs: &Self) -> Self {
+        Self {
+            c0: self.c0.sub(&rhs.c0),
+            c1: self.c1.sub(&rhs.c1),
+        }
+    }
+
+    /// Negation.
+    pub const fn neg(&self) -> Self {
+        Self {
+            c0: self.c0.neg(),
+            c1: self.c1.neg(),
+        }
+    }
+
+    /// Multiplication.
+    pub const fn mul(&self, rhs: &Self) -> Self {
+        let (a0b0, a1b1) = (self.c0.mul(&rhs.c0), self.c1.mul(&rhs.c1));
+        Self {
+            c0: a0b0.add(&W.mul(&a1b1)),
+            c1: self.c0.mul(&rhs.c1).add(&self.c1.mul(&rhs.c0)),
+        }
+    }
+
+    /// The square root of `self`, if any, in variable time.
+    fn sqrt_vartime(&self) -> Option<Self> {
+        let sqrt = |x: Goldilocks| Option::<Goldilocks>::from(x.sqrt());
+        if self.c1 == Goldilocks::ZERO {
+            // c0 is either a square, or W times a square.
+            return match sqrt(self.c0) {
+                Some(c0) => Some(Self {
+                    c0,
+                    c1: Goldilocks::ZERO,
+                }),
+                None => sqrt(self.c0 * W.invert().unwrap()).map(|c1| Self {
+                    c0: Goldilocks::ZERO,
+                    c1,
+                }),
+            };
+        }
+        // (x0 + x1 X)^2 = c0 + c1 X iff x0^2 + W x1^2 = c0 and 2 x0 x1 = c1, so
+        // x0^2 = (c0 ± sqrt(c0^2 - W c1^2)) / 2.
+        let norm = sqrt(self.c0.square() - W * self.c1.square())?;
+        let x0 = sqrt((self.c0 + norm) * Goldilocks::TWO_INV)
+            .or_else(|| sqrt((self.c0 - norm) * Goldilocks::TWO_INV))?;
+        let x1 = self.c1 * x0.double().invert().unwrap();
+        let root = Self { c0: x0, c1: x1 };
+        (root.square() == *self).then_some(root)
+    }
+}
+
+crate::impl_binops_calls!(GoldilocksExt2);
+crate::impl_binops_additive!(GoldilocksExt2, GoldilocksExt2);
+crate::impl_binops_multiplicative!(GoldilocksExt2, GoldilocksExt2);
+crate::impl_binops_multiplicative!(GoldilocksExt2, Goldilocks);
+
+impl core::ops::Mul<&Goldilocks> for &GoldilocksExt2 {
+    type Output = GoldilocksExt2;
+
+    fn mul(self, rhs: &Goldilocks) -> GoldilocksExt2 {
+        GoldilocksExt2 {
+            c0: self.c0 * rhs,
+            c1: self.c1 * rhs,
+        }
+    }
+}
+
+impl<T: core::borrow::Borrow<GoldilocksExt2>> Sum<T> for GoldilocksExt2 {
+    fn sum<I: Iterator<Item = T>>(iter: I) -> Self {
+        iter.fold(Self::ZERO, |acc, x| acc + x.borrow())
+    }
+}
+
+impl<T: core::borrow::Borrow<GoldilocksExt2>> Product<T> for GoldilocksExt2 {
+    fn product<I: Iterator<Item = T>>(iter: I) -> Self {
+        iter.fold(Self::ONE, |acc, x| acc * x.borrow())
+    }
+}
+
+impl ConstantTimeEq for GoldilocksExt2 {
+    fn ct_eq(&self, other: &Self) -> Choice {
+        self.c0.ct_eq(&other.c0) & self.c1.ct_eq(&other.c1)
+    }
+}
+
+impl ConditionallySelectable for GoldilocksExt2 {
+    fn conditional_select(a: &Self, b: &Self, choice: Choice) -> Self {
+        Self {
+            c0: Goldilocks::conditional_select(&a.c0, &b.c0, choice),
+            c1: Goldilocks::conditional_select(&a.c1, &b.c1, choice),
+        }
+    }
+}
+
+impl From<Goldilocks> for GoldilocksExt2 {
+    fn from(c0: Goldilocks) -> Self {
+        Self {
+            c0,
+            c1: Goldilocks::ZERO,
+        }
+    }
+}
+
+impl Field for GoldilocksExt2 {
+    const ZERO: Self = Self {
+        c0: Goldilocks::ZERO,
+        c1: Goldilocks::ZERO,
+    };
+    const ONE: Self = Self {
+        c0: Goldilocks::ONE,
+        c1: Goldilocks::ZERO,
+    };
+
+    fn random(mut rng: impl RngCore) -> Self {
+        Self {
+            c0: Goldilocks::random(&mut rng),
+            c1: Goldilocks::random(&mut rng),
+        }
+    }
+
+    fn square(&self) -> Self {
+        self.mul(self)
+    }
+
+    fn double(&self) -> Self {
+        self.add(self)
+    }
+
+    fn invert(&self) -> CtOption<Self> {
+        // (c0 + c1 X)^{-1} = (c0 - c1 X) / (c0^2 - W c1^2).
+        let norm = self.c0.square() - W * self.c1.square();
+        norm.invert().map(|inv| Self {
+            c0: self.c0 * inv,
+            c1: -self.c1 * inv,
+        })
+    }
+
+    /// Variable time.
+    fn sqrt_ratio(num: &Self, div: &Self) -> (Choice, Self) {
+        // 1 + 3X is not a square, as its norm 1 - 63 is not a square in F.
+        const NON_SQUARE: GoldilocksExt2 = GoldilocksExt2 {
+            c0: Goldilocks(1),
+            c1: Goldilocks(3),
+        };
+        if div.is_zero_vartime() {
+            return (num.is_zero(), Self::ZERO);
+        }
+        let a = *num * div.invert().unwrap();
+        match a.sqrt_vartime() {
+            Some(root) => (Choice::from(1), root),
+            None => (Choice::from(0), (a * NON_SQUARE).sqrt_vartime().unwrap()),
+        }
+    }
+}
+
+impl ExtensionField<Goldilocks> for GoldilocksExt2 {
+    const DEGREE: usize = 2;
+
+    fn coord(&self, i: usize) -> Goldilocks {
+        [self.c0, self.c1][i]
+    }
+
+    fn from_coords(coords: &[Goldilocks]) -> Self {
+        let [c0, c1] = coords.try_into().expect("GoldilocksExt2 has 2 coordinates");
+        Self { c0, c1 }
+    }
+}
+
+impl WithExtension for Goldilocks {
+    type Ext = GoldilocksExt2;
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -247,6 +445,26 @@ mod test {
     crate::field_testing_suite!(Goldilocks, "sqrt");
     crate::field_testing_suite!(Goldilocks, "zeta");
     crate::field_testing_suite!(Goldilocks, "from_uniform_bytes", 64);
+
+    mod ext2 {
+        use super::super::GoldilocksExt2;
+        crate::field_testing_suite!(GoldilocksExt2, "field_arithmetic");
+    }
+
+    #[test]
+    fn test_ext2_sqrt_and_scalar_mul() {
+        use rand_core::OsRng;
+        for _ in 0..10_000 {
+            let a = GoldilocksExt2::random(OsRng);
+            let root = a.square().sqrt().unwrap();
+            assert!(root == a || root == -a);
+            let s = Goldilocks::random(OsRng);
+            assert_eq!(a * s, a * GoldilocksExt2::from(s));
+        }
+        let x = GoldilocksExt2::from_coords(&[Goldilocks::ZERO, Goldilocks::ONE]);
+        assert_eq!(x.square(), GoldilocksExt2::from(W));
+        assert!(bool::from(GoldilocksExt2::from(W).sqrt().is_some()));
+    }
 
     #[test]
     fn test_arithmetic_edge_cases() {
