@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use ff::{Field, FromUniformBytes, PrimeField, WithSmallOrderMulGroup};
+use ff::{Field, PrimeField, WithSmallOrderMulGroup};
 
 use super::{
     Error, LagrangeCoeff, Polynomial, ProvingKey, VerifyingKey,
@@ -20,6 +20,7 @@ use crate::{
         EvaluationDomain, ExtendedLagrangeCoeff, FftDomain, batch_invert_rational,
         commitment::PolynomialCommitmentScheme,
     },
+    transcript::HashToField,
     utils::{arithmetic::parallelize, rational::Rational},
 };
 
@@ -195,7 +196,7 @@ impl<F: Field> Assignment<F> for Assembly<F> {
 }
 
 /// Compute the minimal `k` to compute a circuit.
-pub fn k_from_circuit<F: Ord + Field + FromUniformBytes<64>, C: Circuit<F>>(circuit: &C) -> u32 {
+pub fn k_from_circuit<F: Ord + Field + PrimeField, C: Circuit<F>>(circuit: &C) -> u32 {
     cost_model_options(circuit, 0).min_k
 }
 
@@ -209,7 +210,7 @@ pub fn keygen_vk<F, PCS, ConcreteCircuit>(
     circuit: &ConcreteCircuit,
 ) -> Result<VerifyingKey<F, PCS>, Error>
 where
-    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64> + Ord,
+    F: WithSmallOrderMulGroup<3> + HashToField + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {
@@ -230,7 +231,7 @@ pub fn keygen_vk_with_k<F, PCS, ConcreteCircuit>(
     k: u32,
 ) -> Result<VerifyingKey<F, PCS>, Error>
 where
-    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64> + Ord,
+    F: WithSmallOrderMulGroup<3> + HashToField + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     ConcreteCircuit: Circuit<F>,
 {

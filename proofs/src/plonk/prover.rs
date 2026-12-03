@@ -5,7 +5,7 @@ use std::{
     slice,
 };
 
-use ff::{Field, FromUniformBytes, PrimeField};
+use ff::{Field, PrimeField};
 use rand_core::{CryptoRng, OsRng, RngCore};
 use rayon::iter::{
     IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
@@ -52,7 +52,7 @@ pub fn commit_to_instances<F, PCS>(
     column: usize,
 ) -> PCS::Commitment
 where
-    F: Ord + FromUniformBytes<64>,
+    F: Ord + PrimeField,
     PCS: PolynomialCommitmentScheme<F>,
 {
     let mut poly = domain.empty_lagrange();

@@ -10,7 +10,7 @@ use std::{
     str::FromStr,
 };
 
-use ff::{Field, FromUniformBytes};
+use ff::{Field, PrimeField};
 use serde::Deserialize;
 use serde_derive::Serialize;
 
@@ -209,7 +209,7 @@ pub struct CircuitModel {
 ///
 /// See [`circuit_model`] for the variant that derives `commit` automatically
 /// from a `PolynomialCommitmentScheme`.
-pub fn circuit_model_with<F: Ord + Field + FromUniformBytes<64>>(
+pub fn circuit_model_with<F: Ord + Field + PrimeField>(
     circuit: &impl Circuit<F>,
     nb_committed_instances: usize,
     commit: impl Fn(usize) -> usize,
@@ -300,7 +300,7 @@ pub fn circuit_model_with<F: Ord + Field + FromUniformBytes<64>>(
 /// Given a Plonk circuit, this function returns a [CircuitModel].
 ///
 /// Commitment and scalar field sizes (in bytes) are both derived from `PCS`.
-pub fn circuit_model<F: Ord + Field + FromUniformBytes<64>, PCS: PolynomialCommitmentScheme<F>>(
+pub fn circuit_model<F: Ord + Field + PrimeField, PCS: PolynomialCommitmentScheme<F>>(
     circuit: &impl Circuit<F>,
     nb_committed_instances: usize,
 ) -> CircuitModel {
@@ -325,7 +325,7 @@ pub const COST_MEASURE_END: &str = "__cost_model_measure_end__";
 /// Given a circuit, this function returns [CostOptions]. If no upper bound for
 /// `k` is provided, we iterate until a valid `k` is found (this might delay the
 /// computation).
-pub(crate) fn cost_model_options<F: Ord + Field + FromUniformBytes<64>, C: Circuit<F>>(
+pub(crate) fn cost_model_options<F: Ord + Field + PrimeField, C: Circuit<F>>(
     circuit: &C,
     nb_committed_instances: usize,
 ) -> CostOptions {
@@ -471,7 +471,7 @@ struct DevAssembly<F: Field> {
     has_measured_regions: bool,
 }
 
-impl<F: FromUniformBytes<64> + Ord> DevAssembly<F> {
+impl<F: PrimeField + Ord> DevAssembly<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit,
     /// collecting data about the constraints and their assignments.
     pub fn run<ConcreteCircuit: Circuit<F>>(circuit: &ConcreteCircuit) -> Result<Self, Error> {
@@ -655,7 +655,7 @@ impl<F: Field> Assignment<F> for DevAssembly<F> {
 /// well-formed.
 pub fn dummy_synthesize_run<F, C>(circuit: &C) -> Result<(), Error>
 where
-    F: Ord + Field + FromUniformBytes<64>,
+    F: Ord + Field + PrimeField,
     C: Circuit<F>,
 {
     DevAssembly::run(circuit).map(|_| ())

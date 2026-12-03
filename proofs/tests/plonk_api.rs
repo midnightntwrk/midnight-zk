@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 use assert_matches::assert_matches;
 use blake2b_simd::State;
-use ff::{FromUniformBytes, WithSmallOrderMulGroup};
+use ff::WithSmallOrderMulGroup;
 use midnight_curves::serde::SerdeObject;
 use midnight_proofs::{
     circuit::{Cell, Layouter, SimpleFloorPlanner, Value},
@@ -21,7 +21,7 @@ use midnight_proofs::{
         fflonk::Fflonk,
         kzg::{KZGCommitmentScheme, params::ParamsKZG},
     },
-    transcript::{CircuitTranscript, Hashable, Transcript},
+    transcript::{CircuitTranscript, HashToField, Hashable, Transcript},
     utils::{arithmetic::Field, rational::Rational},
 };
 use rand_core::{CryptoRng, OsRng, RngCore};
@@ -438,7 +438,7 @@ fn plonk_api() {
 
     fn keygen<F, Scheme>(params: &mut Scheme::Parameters) -> ProvingKey<F, Scheme>
     where
-        F: FromUniformBytes<64> + WithSmallOrderMulGroup<3> + Ord,
+        F: HashToField + WithSmallOrderMulGroup<3> + Ord,
         Scheme: PolynomialCommitmentScheme<F>,
     {
         let (_, _, lookup_table) = common!(F);

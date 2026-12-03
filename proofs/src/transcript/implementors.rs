@@ -10,8 +10,8 @@ use midnight_curves::{
 };
 
 use crate::transcript::{
-    BLAKE2B_PREFIX_CHALLENGE, BLAKE2B_PREFIX_COMMON, FieldEncoding, Hashable, Sampleable,
-    TranscriptHash,
+    BLAKE2B_PREFIX_CHALLENGE, BLAKE2B_PREFIX_COMMON, FieldEncoding, HashToField, Hashable,
+    Sampleable, TranscriptHash,
 };
 
 impl TranscriptHash for Blake2bState {
@@ -143,7 +143,7 @@ impl Sampleable<Blake2b256> for midnight_curves::Fq {
 }
 
 /// Implements [`FieldEncoding`] for prime fields, as their canonical
-/// representation.
+/// representation, and [`HashToField`] as their `FromUniformBytes<64>`.
 macro_rules! impl_prime_field_encoding {
     ($($field:ty),*) => {$(
         impl FieldEncoding for $field {
@@ -155,6 +155,12 @@ macro_rules! impl_prime_field_encoding {
 
             fn decode(bytes: &[u8]) -> Option<Self> {
                 Self::from_repr(bytes.try_into().ok()?).into()
+            }
+        }
+
+        impl HashToField for $field {
+            fn hash_to_field(bytes: &[u8; 64]) -> Self {
+                <Self as FromUniformBytes<64>>::from_uniform_bytes(bytes)
             }
         }
     )*};
@@ -182,6 +188,23 @@ impl FieldEncoding for GoldilocksExt2 {
     }
 }
 
+/// Each coordinate is hashed from 32 of the bytes, which leaves a bias of at
+/// most `2^-192` per coordinate.
+#[cfg(feature = "dev-curves")]
+impl HashToField for GoldilocksExt2 {
+    fn hash_to_field(bytes: &[u8; 64]) -> Self {
+        let coord = |half: &[u8]| {
+            let mut wide = [0u8; 64];
+            wide[..32].copy_from_slice(half);
+            Goldilocks::hash_to_field(&wide)
+        };
+        GoldilocksExt2 {
+            c0: coord(&bytes[..32]),
+            c1: coord(&bytes[32..]),
+        }
+    }
+}
+
 impl<H: TranscriptHash<Input = Vec<u8>>, F: FieldEncoding> Hashable<H> for F {
     fn to_input(&self) -> Vec<u8> {
         self.encode()
@@ -198,9 +221,9 @@ impl<H: TranscriptHash<Input = Vec<u8>>, F: FieldEncoding> Hashable<H> for F {
     }
 }
 
-impl<F: FieldEncoding + FromUniformBytes<64>> Sampleable<Blake2bState> for F {
+impl<F: FieldEncoding + HashToField> Sampleable<Blake2bState> for F {
     fn sample(hash_output: Vec<u8>) -> Self {
         let bytes: [u8; 64] = hash_output.try_into().expect("Blake2b output is not 64 bytes");
-        F::from_uniform_bytes(&bytes)
+        F::hash_to_field(&bytes)
     }
 }

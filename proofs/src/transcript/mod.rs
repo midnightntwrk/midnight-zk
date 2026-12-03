@@ -41,6 +41,12 @@ pub trait FieldEncoding: ff::Field {
     fn decode(bytes: &[u8]) -> Option<Self>;
 }
 
+/// A field to which 64 uniformly random bytes map with negligible bias.
+pub trait HashToField: ff::Field {
+    /// The element that `bytes` map to.
+    fn hash_to_field(bytes: &[u8; 64]) -> Self;
+}
+
 /// Traits to represent values that can be hashed with a `TranscriptHash`
 pub trait Hashable<H: TranscriptHash>: Sized {
     /// Converts the hashable type to a format that can be hashed with `H`

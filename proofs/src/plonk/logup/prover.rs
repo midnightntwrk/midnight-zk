@@ -22,7 +22,7 @@
 
 use std::{hash::Hash, iter};
 
-use ff::{BatchInvert, FromUniformBytes, PrimeField};
+use ff::{BatchInvert, PrimeField};
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
 use crate::{
@@ -77,7 +77,7 @@ impl<F: PrimeField + Hash> ChunkedArgument<F> {
         blinding_values: &[F],
     ) -> Result<ComputedMultiplicities<F>, Error>
     where
-        F: FromUniformBytes<64>,
+        F: PrimeField,
         PCS: PolynomialCommitmentScheme<F>,
     {
         assert_eq!(blinding_values.len(), pk.vk.cs.blinding_factors() + 1);
@@ -149,7 +149,7 @@ impl<F: PrimeField + Hash> ComputedMultiplicities<F> {
         blinding_values: Vec<F>,
     ) -> Result<ComputedLogderivative<F>, Error>
     where
-        F: FromUniformBytes<64>,
+        F: PrimeField,
         PCS: PolynomialCommitmentScheme<F>,
     {
         let blinding_factors = pk.vk.cs.blinding_factors();

@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use ff::{Field, FromUniformBytes};
+use ff::{Field, PrimeField};
 use rayon::{
     iter::{
         IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
@@ -592,7 +592,7 @@ impl<F: Field> RowSizer<F> {
     }
 }
 
-impl<F: FromUniformBytes<64> + Ord> RowSizer<F> {
+impl<F: PrimeField + Ord> RowSizer<F> {
     /// Synthesizes `circuit` and returns `(k, n)` — the minimum circuit size
     /// parameters such that `n = 2^k` is large enough to hold all assigned
     /// rows.
@@ -742,7 +742,7 @@ impl<F: Field> Assignment<F> for RowSizer<F> {
     fn pop_namespace(&mut self, _: Option<String>) {}
 }
 
-impl<F: FromUniformBytes<64> + Ord> MockProver<F> {
+impl<F: PrimeField + Ord> MockProver<F> {
     /// Runs a synthetic keygen-and-prove operation on the given circuit,
     /// automatically determining the minimum required `k` (circuit size
     /// parameter).

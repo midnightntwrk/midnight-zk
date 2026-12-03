@@ -6,7 +6,6 @@
 //! [plonk]: https://eprint.iacr.org/2019/953
 
 use blake2b_simd::Params as Blake2bParams;
-use group::ff::FromUniformBytes;
 
 use crate::{
     plonk::permutation::expressions,
@@ -14,7 +13,7 @@ use crate::{
         EvaluationDomain, ExtendedLagrangeCoeff, FftDomain, LagrangeCoeff, PinnedEvaluationDomain,
         Polynomial,
     },
-    transcript::{Hashable, Transcript, TranscriptField, TranscriptHash},
+    transcript::{HashToField, Hashable, Transcript, TranscriptField, TranscriptHash},
     utils::{
         SerdeFormat,
         helpers::{
@@ -59,14 +58,14 @@ use crate::poly::{PolynomialLabel, commitment::PolynomialCommitmentScheme};
 /// A field over which proofs are created and verified, with a transcript of
 /// hash `H`.
 pub trait ProofField<H: TranscriptHash>:
-    TranscriptField<H> + WithSmallOrderMulGroup<3> + FromUniformBytes<64> + Hash + Ord
+    TranscriptField<H> + WithSmallOrderMulGroup<3> + HashToField + Hash + Ord
 {
 }
 
 impl<H, F> ProofField<H> for F
 where
     H: TranscriptHash,
-    F: TranscriptField<H> + WithSmallOrderMulGroup<3> + FromUniformBytes<64> + Hash + Ord,
+    F: TranscriptField<H> + WithSmallOrderMulGroup<3> + HashToField + Hash + Ord,
 {
 }
 
@@ -88,7 +87,7 @@ const VERSION: u8 = 0x03;
 
 impl<F, PCS> VerifyingKey<F, PCS>
 where
-    F: WithSmallOrderMulGroup<3> + FromUniformBytes<64>,
+    F: WithSmallOrderMulGroup<3> + HashToField,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Writes a verifying key to a buffer, with its curve elements serialized
@@ -227,7 +226,7 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
         cs: ConstraintSystem<F>,
     ) -> Self
     where
-        F: FromUniformBytes<64>,
+        F: HashToField,
     {
         // Compute cached values.
         let cs_degree = cs.degree();
@@ -263,7 +262,7 @@ impl<F: PrimeField, PCS: PolynomialCommitmentScheme<F>> VerifyingKey<F, PCS> {
         hasher.update(&buffer);
 
         // Hash in final Blake2bState
-        vk.transcript_repr = F::from_uniform_bytes(hasher.finalize().as_array());
+        vk.transcript_repr = F::hash_to_field(hasher.finalize().as_array());
 
         vk
     }
@@ -399,7 +398,7 @@ pub(in crate::plonk) fn build_phase0_polys<F: PrimeField>(
 
 impl<F, PCS> ProvingKey<F, PCS>
 where
-    F: FromUniformBytes<64>,
+    F: PrimeField,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Get the underlying [`VerifyingKey`].
@@ -419,7 +418,7 @@ where
 
 impl<F, PCS> ProvingKey<F, PCS>
 where
-    F: WithSmallOrderMulGroup<3> + PrimeField + FromUniformBytes<64> + SerdeObject,
+    F: WithSmallOrderMulGroup<3> + PrimeField + HashToField + SerdeObject,
     PCS: PolynomialCommitmentScheme<F>,
 {
     /// Writes a proving key to a buffer: the verifying key, with its curve
@@ -599,7 +598,7 @@ pub(crate) fn evaluate_identities<'a, F, PCS>(
     y: F,
 ) -> F
 where
-    F: FromUniformBytes<64>,
+    F: PrimeField,
     PCS: PolynomialCommitmentScheme<F>,
 {
     // The advice evaluations in the order of `cs.advice_queries`, which is how

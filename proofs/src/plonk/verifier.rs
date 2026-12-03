@@ -3,7 +3,7 @@ use std::{
     iter::{self},
 };
 
-use ff::FromUniformBytes;
+use ff::PrimeField;
 
 use super::{Error, QUOTIENT_LIMB_BLINDERS, VerifyingKey};
 use crate::{
@@ -28,7 +28,7 @@ pub fn parse_trace<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<VerifierTrace<F, PCS>, Error>
 where
-    F: TranscriptField<T::Hash> + FromUniformBytes<64> + Ord,
+    F: TranscriptField<T::Hash> + PrimeField + Ord,
     PCS: PolynomialCommitmentScheme<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: Transcript,
