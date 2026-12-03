@@ -1,5 +1,6 @@
 use ff::PrimeField;
 use group::ff::Field;
+use midnight_curves::ff_ext::ExtensionField;
 use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
 
 use super::{ConstraintSystem, Expression};
@@ -460,9 +461,17 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
     }
 
     /// Create a fresh values buffer, pre-filled with constants.
-    pub fn new_values_buffer(&self, beta: &F, theta: &F, trash_challenge: &F, y: &F) -> Vec<F> {
-        let mut values = vec![F::ZERO; self.values_len];
-        values[..self.constants.len()].copy_from_slice(&self.constants);
+    pub fn new_values_buffer<E: ExtensionField<F>>(
+        &self,
+        beta: &E,
+        theta: &E,
+        trash_challenge: &E,
+        y: &E,
+    ) -> Vec<E> {
+        let mut values = vec![E::ZERO; self.values_len];
+        for (value, constant) in values.iter_mut().zip(self.constants.iter()) {
+            *value = E::from(*constant);
+        }
         values[self.beta_idx as usize] = *beta;
         values[self.theta_idx as usize] = *theta;
         values[self.trash_challenge_idx as usize] = *trash_challenge;
@@ -474,25 +483,25 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
     /// across elements (only column reads and intermediates are overwritten).
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate<B: PolynomialRepresentation>(
+    pub fn evaluate<E: ExtensionField<F>, B: PolynomialRepresentation>(
         &self,
-        values: &mut [F],
+        values: &mut [E],
         fixed: &[Polynomial<F, B>],
         advice: &[Polynomial<F, B>],
         instance: &[Polynomial<F, B>],
         rotations: &[usize],
-        previous_value: &F,
-    ) -> F {
+        previous_value: &E,
+    ) -> E {
         values[self.previous_value_idx as usize] = *previous_value;
 
         // Step 1: Load column values into the buffer.
         for cr in &self.column_reads {
-            values[cr.dst as usize] = match cr.col_type {
+            values[cr.dst as usize] = E::from(match cr.col_type {
                 COL_TYPE_FIXED => fixed[cr.col_idx as usize][rotations[cr.rot_idx as usize]],
                 COL_TYPE_ADVICE => advice[cr.col_idx as usize][rotations[cr.rot_idx as usize]],
                 COL_TYPE_INSTANCE => instance[cr.col_idx as usize][rotations[cr.rot_idx as usize]],
                 _ => unreachable!(),
-            };
+            });
         }
 
         // Step 2: Evaluate flattened operations.
@@ -527,10 +536,14 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
     // The `for b in 0..BATCH` loops below index BATCH parallel buffers; rewriting
     // them as iterators would obscure the const-generic unroll. `b` is the index.
     #[allow(clippy::needless_range_loop)]
-    pub fn evaluate_chunk<const BATCH: usize, Repr: PolynomialRepresentation>(
+    pub fn evaluate_chunk<
+        const BATCH: usize,
+        E: ExtensionField<F>,
+        Repr: PolynomialRepresentation,
+    >(
         &self,
-        template_buf: &[F],
-        output: &mut [F],
+        template_buf: &[E],
+        output: &mut [E],
         start: usize,
         fixed: &[Polynomial<F, Repr>],
         advice: &[Polynomial<F, Repr>],
@@ -552,7 +565,7 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
             .collect();
 
         // BATCH values buffers, reused across batches.
-        let mut bufs: [Vec<F>; BATCH] = std::array::from_fn(|_| template_buf.to_vec());
+        let mut bufs: [Vec<E>; BATCH] = std::array::from_fn(|_| template_buf.to_vec());
         let mut all_rots: [Vec<usize>; BATCH] = std::array::from_fn(|_| vec![0usize; num_rots]);
 
         let mut pos = 0;
@@ -568,12 +581,12 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
                 bufs[b][pv_i] = output[pos + b];
                 for cr in &self.column_reads {
                     let rot = all_rots[b][cr.rot_idx as usize];
-                    bufs[b][cr.dst as usize] = match cr.col_type {
+                    bufs[b][cr.dst as usize] = E::from(match cr.col_type {
                         COL_TYPE_FIXED => fixed[cr.col_idx as usize][rot],
                         COL_TYPE_ADVICE => advice[cr.col_idx as usize][rot],
                         COL_TYPE_INSTANCE => instance[cr.col_idx as usize][rot],
                         _ => unreachable!(),
-                    };
+                    });
                 }
             }
 
@@ -637,7 +650,7 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
                 for (ri, stride) in rot_strides.iter().enumerate() {
                     rot_indices[ri] = idx.wrapping_add(*stride) & mask;
                 }
-                output[pos] = self.evaluate::<Repr>(
+                output[pos] = self.evaluate::<E, Repr>(
                     &mut buf,
                     fixed,
                     advice,
@@ -852,7 +865,7 @@ impl<F: PrimeField> Evaluator<F> {
         let flat = &self.custom_gates_flat;
         let template = flat.new_values_buffer(&beta, &theta, &trash_challenge, &y);
         parallelize(&mut values, |values, start| {
-            flat.evaluate_chunk::<4, B>(
+            flat.evaluate_chunk::<4, F, B>(
                 &template, values, start, fixed, advice, instance, log_scale, log_n,
             );
         });
@@ -1088,7 +1101,7 @@ impl<F: PrimeField> Evaluator<F> {
                         for (ri, rot) in flat.rotations.iter().enumerate() {
                             rot_indices[ri] = get_rotation_idx(idx, *rot, log_scale, log_n);
                         }
-                        flat.evaluate::<B>(
+                        flat.evaluate::<F, B>(
                             &mut bufs[fi],
                             fixed,
                             advice,
@@ -1131,7 +1144,7 @@ impl<F: PrimeField> Evaluator<F> {
                     for (ri, rot) in flat.rotations.iter().enumerate() {
                         rot_indices[ri] = get_rotation_idx(idx, *rot, log_scale, log_n);
                     }
-                    let compressed_expression = flat.evaluate::<B>(
+                    let compressed_expression = flat.evaluate::<F, B>(
                         &mut trash_bufs[n],
                         fixed,
                         advice,
@@ -1473,7 +1486,7 @@ mod tests {
         // Checks negative (under 0) and positive (over n) wrap-around.
         for idx in 0..n {
             let mut buf = flat.new_values_buffer(&beta, &theta, &tc, &y);
-            let got = flat.evaluate::<LagrangeCoeff>(
+            let got = flat.evaluate::<Fq, LagrangeCoeff>(
                 &mut buf,
                 &fixed,
                 &advice,
@@ -1488,7 +1501,7 @@ mod tests {
         macro_rules! check_chunk {
             ($B:literal, $start:expr, $len:expr) => {{
                 let mut out: Vec<Fq> = prev[$start..$start + $len].to_vec();
-                flat.evaluate_chunk::<$B, LagrangeCoeff>(
+                flat.evaluate_chunk::<$B, Fq, LagrangeCoeff>(
                     &challenges,
                     &mut out,
                     $start,
