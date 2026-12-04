@@ -31,11 +31,12 @@
 use std::{
     hash::Hash,
     io::{self, Read},
+    marker::PhantomData,
 };
 
-use blake2b_simd::Params;
+use blake2b_simd::State as Blake2bState;
 use ff::{BatchInvert, Field, PrimeField};
-use midnight_curves::ff_ext::WithExtension;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use rayon::prelude::*;
 
 use crate::{
@@ -45,7 +46,7 @@ use crate::{
         fri::{
             DeepQuotient, FriCommitment, FriGuard, FriParams, bit_reverse, commit, commit_group,
             deep_quotient, deserialize_commitment, hash_values, lde_ext, leaf_values,
-            merkle::{Digest, verify_multi_path},
+            merkle::{Digest, MerkleHash, verify_multi_path},
             merkle_tree, prover_groups, read_commitment, read_digest, root_of_unity, sample_index,
             write_commitment, write_digest,
         },
@@ -61,10 +62,15 @@ use crate::{
 /// The [STIR scheme](self), at initial rate `2^-LOG_BLOWUP`, folding by
 /// `2^LOG_FOLDING` in every round, with proofs of work of `POW_BITS` bits.
 #[derive(Clone, Debug)]
-pub struct StirPCS<const LOG_BLOWUP: u32 = 1, const LOG_FOLDING: u32 = 4, const POW_BITS: u32 = 16>;
+pub struct StirPCS<
+    const LOG_BLOWUP: u32 = 1,
+    const LOG_FOLDING: u32 = 4,
+    const POW_BITS: u32 = 16,
+    H = Blake2bState,
+>(PhantomData<H>);
 
-impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
-    StirPCS<LOG_BLOWUP, LOG_FOLDING, POW_BITS>
+impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32, H>
+    StirPCS<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>
 {
     /// The conjectured security of the low-degree test, in bits.
     pub const SECURITY_BITS: u32 = 100;
@@ -205,46 +211,49 @@ impl<E: Field> Quotient<E> {
     }
 }
 
-/// Whether the Blake2b digest of `seed` and `nonce` ends with `bits` zero bits.
-fn pow_valid<F: FieldEncoding>(seed: &[u8], nonce: &F, bits: u32) -> bool {
-    let mut state = Params::new().hash_length(32).to_state();
-    state.update(seed).update(&nonce.encode());
-    let digest: [u8; 8] = state.finalize().as_bytes()[..8].try_into().unwrap();
-    u64::from_le_bytes(digest).trailing_zeros() >= bits
+/// Whether the digest of a leaf holding the coordinates of `seed` and `nonce`
+/// starts with a 64-bit word ending with `bits` zero bits.
+fn pow_valid<F: WithExtension, H: MerkleHash<F>>(seed: &F::Ext, nonce: F, bits: u32) -> bool {
+    let mut values: Vec<F> = (0..F::Ext::DEGREE).map(|i| seed.coord(i)).collect();
+    values.push(nonce);
+    let digest = H::hash_leaf(&values);
+    u64::from_le_bytes(digest[..8].try_into().unwrap()).trailing_zeros() >= bits
 }
 
 /// Writes a nonce whose digest with a squeezed seed passes [`pow_valid`].
-fn grind<F, T>(transcript: &mut T, bits: u32) -> io::Result<()>
+fn grind<F, H, T>(transcript: &mut T, bits: u32) -> io::Result<()>
 where
-    F: WithExtension + FieldEncoding + TranscriptField<T::Hash>,
-    F::Ext: FieldEncoding + TranscriptField<T::Hash>,
+    F: WithExtension + TranscriptField<T::Hash>,
+    F::Ext: TranscriptField<T::Hash>,
+    H: MerkleHash<F>,
     T: Transcript,
 {
     if bits == 0 {
         return Ok(());
     }
-    let seed = transcript.squeeze_challenge::<F::Ext>().encode();
+    let seed = transcript.squeeze_challenge::<F::Ext>();
     let nonce = (0..u64::MAX)
         .into_par_iter()
         .map(F::from)
-        .find_any(|nonce| pow_valid(&seed, nonce, bits))
+        .find_any(|nonce| pow_valid::<F, H>(&seed, *nonce, bits))
         .expect("a valid nonce");
     transcript.write(&nonce)
 }
 
 /// Whether the nonce written by [`grind`] is valid.
-fn verify_grind<F, T>(transcript: &mut T, bits: u32) -> io::Result<bool>
+fn verify_grind<F, H, T>(transcript: &mut T, bits: u32) -> io::Result<bool>
 where
-    F: WithExtension + FieldEncoding + TranscriptField<T::Hash>,
-    F::Ext: FieldEncoding + TranscriptField<T::Hash>,
+    F: WithExtension + TranscriptField<T::Hash>,
+    F::Ext: TranscriptField<T::Hash>,
+    H: MerkleHash<F>,
     T: Transcript,
 {
     if bits == 0 {
         return Ok(true);
     }
-    let seed = transcript.squeeze_challenge::<F::Ext>().encode();
+    let seed = transcript.squeeze_challenge::<F::Ext>();
     let nonce: F = transcript.read()?;
-    Ok(pow_valid(&seed, &nonce, bits))
+    Ok(pow_valid::<F, H>(&seed, nonce, bits))
 }
 
 /// Samples `num` positions below `2^bits`, and returns the distinct ones in
@@ -267,11 +276,12 @@ fn leaves_of(positions: &[usize], log_arity: u32) -> Vec<usize> {
     leaves
 }
 
-impl<F, const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
-    PolynomialCommitmentScheme<F> for StirPCS<LOG_BLOWUP, LOG_FOLDING, POW_BITS>
+impl<F, const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32, H>
+    PolynomialCommitmentScheme<F> for StirPCS<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>
 where
     F: WithExtension + FieldEncoding,
     F::Ext: FieldEncoding,
+    H: MerkleHash<F>,
 {
     type Parameters = FriParams;
     type VerifierParameters = ();
@@ -302,7 +312,7 @@ where
         polynomials: &[&Polynomial<F, B>],
         labels: &[PolynomialLabel],
     ) -> FriCommitment {
-        commit(params, polynomials, labels, LOG_BLOWUP, 1)
+        commit::<F, B, H>(params, polynomials, labels, LOG_BLOWUP, 1)
     }
 
     fn read_commitment<T>(
@@ -353,10 +363,10 @@ where
         if log_n < LOG_FOLDING + rounds {
             return Err(Error::OpeningError);
         }
-        let committed: Vec<_> = groups.iter().map(|g| commit_group(g, log_n, 1)).collect();
+        let committed: Vec<_> = groups.iter().map(|g| commit_group::<F, H>(g, log_n, 1)).collect();
         let arity = 1 << LOG_FOLDING;
         let commit_oracle = |evals: Vec<F::Ext>| {
-            let tree = merkle_tree(std::slice::from_ref(&evals), arity);
+            let tree = merkle_tree::<F, F::Ext, H>(std::slice::from_ref(&evals), arity);
             (evals, tree)
         };
 
@@ -379,7 +389,7 @@ where
                 g.iter().try_for_each(|c| transcript.write(c)).map_err(io_err)?;
                 None
             };
-            grind::<F, T>(transcript, POW_BITS).map_err(io_err)?;
+            grind::<F, H, T>(transcript, POW_BITS).map_err(io_err)?;
 
             let positions = sample_positions::<F, T>(transcript, Self::num_queries(i), log_n);
             let leaves = leaves_of(&positions, LOG_FOLDING);
@@ -468,7 +478,7 @@ where
                 let last = (0..degree).map(|_| transcript.read()).collect::<io::Result<_>>();
                 (None, last.map_err(io_err)?)
             };
-            if !verify_grind::<F, T>(transcript, POW_BITS).map_err(io_err)? {
+            if !verify_grind::<F, H, T>(transcript, POW_BITS).map_err(io_err)? {
                 return Err(Error::OpeningError);
             }
 
@@ -484,9 +494,10 @@ where
                         .map(|_| (0..width).map(|_| transcript.read::<F>()).collect())
                         .collect::<io::Result<Vec<Vec<F>>>>()
                         .map_err(io_err)?;
-                    let hashed = positions.iter().zip(&rows).map(|(p, r)| (*p, hash_values(r)));
+                    let hashed =
+                        positions.iter().zip(&rows).map(|(p, r)| (*p, hash_values::<F, F, H>(r)));
                     let read = || read_digest(transcript).ok();
-                    if !verify_multi_path(&commitment.root, log_n, hashed.collect(), read) {
+                    if !verify_multi_path::<F, H>(&commitment.root, log_n, hashed.collect(), read) {
                         return Err(Error::OpeningError);
                     }
                     opened.push(rows);
@@ -510,9 +521,10 @@ where
                     .map_err(io_err)?;
                 values.push(leaf_values);
             }
-            let hashed = leaves.iter().zip(&values).map(|(l, v)| (*l, hash_values(v)));
+            let hashed =
+                leaves.iter().zip(&values).map(|(l, v)| (*l, hash_values::<F, F::Ext, H>(v)));
             let read = || read_digest(transcript).ok();
-            if !verify_multi_path(&root, log_n - LOG_FOLDING, hashed.collect(), read) {
+            if !verify_multi_path::<F, H>(&root, log_n - LOG_FOLDING, hashed.collect(), read) {
                 return Err(Error::OpeningError);
             }
             if let Some(quotient) = &quotient {

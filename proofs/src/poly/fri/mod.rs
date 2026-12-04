@@ -21,10 +21,12 @@ use std::{
     collections::BTreeMap,
     hash::Hash,
     io::{self, Read},
+    marker::PhantomData,
 };
 
+use blake2b_simd::State as Blake2bState;
 use ff::{Field, PrimeField};
-use merkle::{Digest, MerkleTree, hash_leaf, verify_path};
+use merkle::{Digest, MerkleHash, MerkleTree, verify_path};
 use midnight_curves::{
     ff_ext::{ExtensionField, WithExtension},
     fft::best_fft,
@@ -47,9 +49,9 @@ use crate::{
 /// The [FRI scheme](self), at rate `2^-LOG_BLOWUP`: the ratio between the
 /// degree bound and the size of the evaluation domain.
 #[derive(Clone, Debug)]
-pub struct FriPCS<const LOG_BLOWUP: u32 = 1>;
+pub struct FriPCS<const LOG_BLOWUP: u32 = 1, H = Blake2bState>(PhantomData<H>);
 
-impl<const LOG_BLOWUP: u32> FriPCS<LOG_BLOWUP> {
+impl<const LOG_BLOWUP: u32, H> FriPCS<LOG_BLOWUP, H> {
     /// The conjectured security of the low-degree test, in bits.
     pub const SECURITY_BITS: usize = 100;
 
@@ -235,16 +237,28 @@ pub(crate) fn leaf_values<F: Copy>(columns: &[Vec<F>], j: usize, width: usize) -
     rows.flat_map(|row| columns.iter().map(move |c| c[row])).collect()
 }
 
-/// The digest of a leaf holding `values`.
-pub(crate) fn hash_values<F: FieldEncoding>(values: &[F]) -> Digest {
-    hash_leaf(&values.iter().flat_map(|v| v.encode()).collect::<Vec<_>>())
+/// The digest of a leaf holding `values`, through their coordinates over `F`.
+pub(crate) fn hash_values<F, E, H>(values: &[E]) -> Digest
+where
+    F: Field,
+    E: ExtensionField<F>,
+    H: MerkleHash<F>,
+{
+    let coords = values.iter().flat_map(|v| (0..E::DEGREE).map(|i| v.coord(i)));
+    H::hash_leaf(&coords.collect::<Vec<_>>())
 }
 
 /// The Merkle tree of `columns`, with `width` rows per leaf.
-pub(crate) fn merkle_tree<F: FieldEncoding>(columns: &[Vec<F>], width: usize) -> MerkleTree {
+pub(crate) fn merkle_tree<F, E, H>(columns: &[Vec<E>], width: usize) -> MerkleTree
+where
+    F: Field,
+    E: ExtensionField<F> + Send + Sync,
+    H: MerkleHash<F>,
+{
     let num_leaves = columns[0].len() / width;
     let leaves = (0..num_leaves).into_par_iter();
-    MerkleTree::new(leaves.map(|j| hash_values(&leaf_values(columns, j, width))).collect())
+    let leaves = leaves.map(|j| hash_values::<F, E, H>(&leaf_values(columns, j, width)));
+    MerkleTree::new::<F, H>(leaves.collect())
 }
 
 /// The evaluations of the committed polynomials of a group, and their tree.
@@ -253,13 +267,13 @@ pub(crate) struct CommittedGroup<F> {
     pub(crate) tree: MerkleTree,
 }
 
-pub(crate) fn commit_group<F: PrimeField + FieldEncoding>(
+pub(crate) fn commit_group<F: PrimeField, H: MerkleHash<F>>(
     coeffs: &[&[F]],
     log_n: u32,
     width: usize,
 ) -> CommittedGroup<F> {
     let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n)).collect();
-    let tree = merkle_tree(&ldes, width);
+    let tree = merkle_tree::<F, F, H>(&ldes, width);
     CommittedGroup { ldes, tree }
 }
 
@@ -334,7 +348,7 @@ where
 /// Commits to `polynomials` through their evaluations on a domain
 /// `2^log_blowup` times larger than their degree bound, with `width` rows per
 /// leaf.
-pub(crate) fn commit<F, B>(
+pub(crate) fn commit<F, B, H>(
     params: &FriParams,
     polynomials: &[&Polynomial<F, B>],
     labels: &[PolynomialLabel],
@@ -342,8 +356,9 @@ pub(crate) fn commit<F, B>(
     width: usize,
 ) -> FriCommitment
 where
-    F: PrimeField + FieldEncoding,
+    F: PrimeField,
     B: PolynomialRepresentation,
+    H: MerkleHash<F>,
 {
     assert_eq!(
         polynomials.len(),
@@ -361,7 +376,7 @@ where
     );
     let coeffs: Vec<_> = polynomials.par_iter().map(|p| coefficients(p)).collect();
     let coeffs: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
-    let group = commit_group(&coeffs, k + log_blowup, width);
+    let group = commit_group::<F, H>(&coeffs, k + log_blowup, width);
     FriCommitment {
         root: group.tree.root(),
         labels: labels.to_vec(),
@@ -537,10 +552,11 @@ impl<'com, F: WithExtension> DeepQuotient<'com, F> {
     }
 }
 
-impl<F, const LOG_BLOWUP: u32> PolynomialCommitmentScheme<F> for FriPCS<LOG_BLOWUP>
+impl<F, const LOG_BLOWUP: u32, H> PolynomialCommitmentScheme<F> for FriPCS<LOG_BLOWUP, H>
 where
     F: WithExtension + FieldEncoding,
     F::Ext: FieldEncoding,
+    H: MerkleHash<F>,
 {
     type Parameters = FriParams;
     type VerifierParameters = ();
@@ -563,7 +579,7 @@ where
         polynomials: &[&Polynomial<F, B>],
         labels: &[PolynomialLabel],
     ) -> FriCommitment {
-        commit(params, polynomials, labels, LOG_BLOWUP, 2)
+        commit::<F, B, H>(params, polynomials, labels, LOG_BLOWUP, 2)
     }
 
     fn read_commitment<T>(
@@ -610,7 +626,7 @@ where
         }
         let (groups, k) = prover_groups(queries)?;
         let log_n = k + LOG_BLOWUP;
-        let committed: Vec<_> = groups.iter().map(|g| commit_group(g, log_n, 2)).collect();
+        let committed: Vec<_> = groups.iter().map(|g| commit_group::<F, H>(g, log_n, 2)).collect();
 
         let alpha: F::Ext = transcript.squeeze_challenge();
         let mut layer = lde_ext::<F, F::Ext>(&deep_quotient(queries, alpha, 1 << k), log_n);
@@ -626,7 +642,7 @@ where
             layer = fold(&layer, beta, shift_inv, &inv_omegas, r);
             shift_inv = shift_inv.square();
             if r + 1 < k {
-                let tree = merkle_tree(std::slice::from_ref(&layer), 2);
+                let tree = merkle_tree::<F, F::Ext, H>(std::slice::from_ref(&layer), 2);
                 write_digest(transcript, tree.root()).map_err(io_err)?;
                 layers.push((layer.clone(), tree));
             }
@@ -720,7 +736,8 @@ where
                     .map(|_| read_digest(transcript))
                     .collect::<io::Result<_>>()
                     .map_err(io_err)?;
-                if !verify_path(&commitment.root, i, hash_values(&values), &path) {
+                let leaf = hash_values::<F, F, H>(&values);
+                if !verify_path::<F, H>(&commitment.root, i, leaf, &path) {
                     return Err(Error::OpeningError);
                 }
                 opened.push(values);
@@ -755,7 +772,8 @@ where
                         .map(|_| read_digest(transcript))
                         .collect::<io::Result<_>>()
                         .map_err(io_err)?;
-                    if !verify_path(&roots[r], index >> 1, hash_values(&values), &path)
+                    let leaf = hash_values::<F, F::Ext, H>(&values);
+                    if !verify_path::<F, H>(&roots[r], index >> 1, leaf, &path)
                         || values[index & 1] != folded
                     {
                         return Err(Error::OpeningError);

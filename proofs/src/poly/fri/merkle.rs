@@ -1,25 +1,43 @@
-//! Binary Merkle trees over Blake2b-256.
+//! Binary Merkle trees over a hash of field elements.
 
-use blake2b_simd::Params;
+use std::fmt::Debug;
+
+use blake2b_simd::{Params, State as Blake2bState};
 use rayon::prelude::*;
 
-/// A Blake2b-256 digest.
+use crate::transcript::FieldEncoding;
+
+/// A 32-byte digest.
 pub type Digest = [u8; 32];
+
+/// A hash of leaves of elements of `F`, and of pairs of digests.
+pub trait MerkleHash<F>: Clone + Debug + Send + Sync + 'static {
+    /// The digest of a leaf holding `values`.
+    fn hash_leaf(values: &[F]) -> Digest;
+
+    /// The digest of a node of children `left` and `right`.
+    fn hash_node(left: &Digest, right: &Digest) -> Digest;
+}
 
 const LEAF_PREFIX: u8 = 0;
 const NODE_PREFIX: u8 = 1;
 
-/// The digest of a leaf holding `data`.
-pub fn hash_leaf(data: &[u8]) -> Digest {
-    let mut state = Params::new().hash_length(32).to_state();
-    state.update(&[LEAF_PREFIX]).update(data);
-    state.finalize().as_bytes().try_into().expect("a 32-byte digest")
-}
+/// Blake2b-256 of the encodings, prefixed by whether they are a leaf or a node.
+impl<F: FieldEncoding> MerkleHash<F> for Blake2bState {
+    fn hash_leaf(values: &[F]) -> Digest {
+        let mut state = Params::new().hash_length(32).to_state();
+        state.update(&[LEAF_PREFIX]);
+        values.iter().for_each(|v| {
+            state.update(&v.encode());
+        });
+        state.finalize().as_bytes().try_into().expect("a 32-byte digest")
+    }
 
-fn hash_node(left: &Digest, right: &Digest) -> Digest {
-    let mut state = Params::new().hash_length(32).to_state();
-    state.update(&[NODE_PREFIX]).update(left).update(right);
-    state.finalize().as_bytes().try_into().expect("a 32-byte digest")
+    fn hash_node(left: &Digest, right: &Digest) -> Digest {
+        let mut state = Params::new().hash_length(32).to_state();
+        state.update(&[NODE_PREFIX]).update(left).update(right);
+        state.finalize().as_bytes().try_into().expect("a 32-byte digest")
+    }
 }
 
 /// A binary Merkle tree, with every layer stored from the leaves up.
@@ -34,7 +52,7 @@ impl MerkleTree {
     /// # Panics
     ///
     /// Panics if the number of leaves is not a power of two.
-    pub fn new(leaves: Vec<Digest>) -> Self {
+    pub fn new<F, H: MerkleHash<F>>(leaves: Vec<Digest>) -> Self {
         assert!(
             leaves.len().is_power_of_two(),
             "the number of leaves of a Merkle tree must be a power of two"
@@ -42,7 +60,7 @@ impl MerkleTree {
         let mut layers = vec![leaves];
         while layers.last().unwrap().len() > 1 {
             let next = (layers.last().unwrap().par_chunks(2))
-                .map(|pair| hash_node(&pair[0], &pair[1]))
+                .map(|pair| H::hash_node(&pair[0], &pair[1]))
                 .collect();
             layers.push(next);
         }
@@ -96,7 +114,7 @@ impl MerkleTree {
 /// [`MerkleTree::multi_path`], authenticate `leaves`, pairs of an index and a
 /// digest with distinct and increasing indices, in the tree of depth `depth`
 /// and root `root`.
-pub fn verify_multi_path(
+pub fn verify_multi_path<F, H: MerkleHash<F>>(
     root: &Digest,
     depth: u32,
     mut leaves: Vec<(usize, Digest)>,
@@ -113,13 +131,13 @@ pub fn verify_multi_path(
             let parent = match leaves.get(i + 1) {
                 Some((next, right)) if index & 1 == 0 && *next == index + 1 => {
                     i += 1;
-                    hash_node(&node, right)
+                    H::hash_node(&node, right)
                 }
                 _ => {
                     let Some(s) = sibling() else { return false };
                     match index & 1 {
-                        0 => hash_node(&node, &s),
-                        _ => hash_node(&s, &node),
+                        0 => H::hash_node(&node, &s),
+                        _ => H::hash_node(&s, &node),
                     }
                 }
             };
@@ -133,11 +151,16 @@ pub fn verify_multi_path(
 
 /// Whether `path` authenticates `leaf` as leaf `index` of the tree of root
 /// `root`.
-pub fn verify_path(root: &Digest, mut index: usize, leaf: Digest, path: &[Digest]) -> bool {
+pub fn verify_path<F, H: MerkleHash<F>>(
+    root: &Digest,
+    mut index: usize,
+    leaf: Digest,
+    path: &[Digest],
+) -> bool {
     let computed = path.iter().fold(leaf, |node, sibling| {
         let parent = match index & 1 {
-            0 => hash_node(&node, sibling),
-            _ => hash_node(sibling, &node),
+            0 => H::hash_node(&node, sibling),
+            _ => H::hash_node(sibling, &node),
         };
         index >>= 1;
         parent
@@ -147,29 +170,38 @@ pub fn verify_path(root: &Digest, mut index: usize, leaf: Digest, path: &[Digest
 
 #[cfg(test)]
 mod tests {
+    use midnight_curves::Fq as F;
+
     use super::*;
+
+    type H = Blake2bState;
+
+    fn leaf(i: u64) -> Digest {
+        <H as MerkleHash<F>>::hash_leaf(&[F::from(i)])
+    }
 
     #[test]
     fn test_paths() {
-        let leaves: Vec<_> = (0..8u8).map(|i| hash_leaf(&[i])).collect();
-        let tree = MerkleTree::new(leaves.clone());
+        let leaves: Vec<_> = (0..8).map(leaf).collect();
+        let tree = MerkleTree::new::<F, H>(leaves.clone());
         for (i, leaf) in leaves.iter().enumerate() {
             let path = tree.path(i);
             assert_eq!(path.len(), 3);
-            assert!(verify_path(&tree.root(), i, *leaf, &path));
-            assert!(!verify_path(&tree.root(), i ^ 1, *leaf, &path));
-            assert!(!verify_path(&tree.root(), i + 8, *leaf, &path));
+            assert!(verify_path::<F, H>(&tree.root(), i, *leaf, &path));
+            assert!(!verify_path::<F, H>(&tree.root(), i ^ 1, *leaf, &path));
+            assert!(!verify_path::<F, H>(&tree.root(), i + 8, *leaf, &path));
         }
     }
 
     #[test]
     fn test_multi_paths() {
-        let leaves: Vec<_> = (0..16u8).map(|i| hash_leaf(&[i])).collect();
-        let tree = MerkleTree::new(leaves.clone());
+        let leaves: Vec<_> = (0..16).map(leaf).collect();
+        let tree = MerkleTree::new::<F, H>(leaves.clone());
         let verify = |indices: &[usize], proof: &[Digest]| {
             let opened = indices.iter().map(|&i| (i, leaves[i])).collect();
             let mut proof = proof.iter().copied();
-            verify_multi_path(&tree.root(), 4, opened, || proof.next()) && proof.next().is_none()
+            verify_multi_path::<F, H>(&tree.root(), 4, opened, || proof.next())
+                && proof.next().is_none()
         };
         for indices in [
             vec![0],
