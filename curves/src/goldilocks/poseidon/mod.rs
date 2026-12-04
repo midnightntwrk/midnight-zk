@@ -57,15 +57,31 @@ pub fn sbox(x: F) -> F {
     x3.square() * x
 }
 
+/// The product of the MDS matrix and `state`, each row accumulated without
+/// reduction, as its entries are small.
+fn mds_layer(state: &[F; WIDTH]) -> [F; WIDTH] {
+    core::array::from_fn(|r| {
+        let row =
+            (0..WIDTH).map(|i| (MDS_CIRC[(i + WIDTH - r) % WIDTH] as u128) * state[i].0 as u128);
+        let diag = if r == 0 {
+            MDS_DIAG_0 as u128 * state[0].0 as u128
+        } else {
+            0
+        };
+        F::reduce128(row.sum::<u128>() + diag)
+    })
+}
+
 /// The Poseidon permutation.
 pub fn permutation(mut state: [F; WIDTH]) -> [F; WIDTH] {
-    let rounds = 2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS;
-    for round in 0..rounds {
-        let full = !(HALF_FULL_ROUNDS..HALF_FULL_ROUNDS + PARTIAL_ROUNDS).contains(&round);
-        let rc = round_constants(round);
-        let mut s: [F; WIDTH] = core::array::from_fn(|i| state[i] + rc[i]);
-        s.iter_mut().take(if full { WIDTH } else { 1 }).for_each(|x| *x = sbox(*x));
-        state = core::array::from_fn(|r| (0..WIDTH).map(|i| mds(r, i) * s[i]).sum());
+    let partial = HALF_FULL_ROUNDS..HALF_FULL_ROUNDS + PARTIAL_ROUNDS;
+    for (round, rc) in ROUND_CONSTANTS.iter().enumerate() {
+        state.iter_mut().zip(rc).for_each(|(x, c)| *x += F::from_u64_reduced(*c));
+        match partial.contains(&round) {
+            true => state[0] = sbox(state[0]),
+            false => state.iter_mut().for_each(|x| *x = sbox(*x)),
+        }
+        state = mds_layer(&state);
     }
     state
 }
