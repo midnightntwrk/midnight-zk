@@ -385,6 +385,14 @@ fn criterion_benchmark(c: &mut Criterion) {
         bench_scheme::<Goldilocks, FriPCS<2>>(c, "FRI-goldilocks-rate-1/4");
         bench_scheme::<Goldilocks, FriPCS<3>>(c, "FRI-goldilocks-rate-1/8");
     }
+    #[cfg(all(feature = "stir", feature = "dev-curves"))]
+    {
+        use midnight_curves::goldilocks::Goldilocks;
+        use midnight_proofs::poly::stir::StirPCS;
+        bench_scheme::<Goldilocks, StirPCS<1>>(c, "STIR-goldilocks-rate-1/2");
+        bench_scheme::<Goldilocks, StirPCS<2>>(c, "STIR-goldilocks-rate-1/4");
+        bench_scheme::<Goldilocks, StirPCS<3>>(c, "STIR-goldilocks-rate-1/8");
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);
