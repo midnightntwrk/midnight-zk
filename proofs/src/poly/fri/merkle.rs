@@ -3,9 +3,18 @@
 use std::fmt::Debug;
 
 use blake2b_simd::{Params, State as Blake2bState};
+#[cfg(feature = "dev-curves")]
+use ff::Field;
+#[cfg(feature = "dev-curves")]
+use midnight_curves::goldilocks::{
+    Goldilocks,
+    poseidon::{WIDTH, permutation},
+};
 use rayon::prelude::*;
 
 use crate::transcript::FieldEncoding;
+#[cfg(feature = "dev-curves")]
+use crate::transcript::{PoseidonGoldilocks, poseidon_goldilocks::RATE};
 
 /// A 32-byte digest.
 pub type Digest = [u8; 32];
@@ -37,6 +46,44 @@ impl<F: FieldEncoding> MerkleHash<F> for Blake2bState {
         let mut state = Params::new().hash_length(32).to_state();
         state.update(&[NODE_PREFIX]).update(left).update(right);
         state.finalize().as_bytes().try_into().expect("a 32-byte digest")
+    }
+}
+
+/// The elements of a digest of [`PoseidonGoldilocks`], each from 8 bytes in
+/// little-endian order.
+#[cfg(feature = "dev-curves")]
+pub fn digest_elements(digest: &Digest) -> [Goldilocks; 4] {
+    core::array::from_fn(|i| {
+        Goldilocks::from(u64::from_le_bytes(digest[8 * i..][..8].try_into().unwrap()))
+    })
+}
+
+#[cfg(feature = "dev-curves")]
+fn elements_digest(elements: &[Goldilocks]) -> Digest {
+    let bytes: Vec<u8> = elements[..4].iter().flat_map(|e| e.encode()).collect();
+    bytes.try_into().unwrap()
+}
+
+/// A leaf is absorbed by chunks of 8 elements overwriting the rate, from a
+/// state whose capacity starts with a 1. A node is the permutation of its
+/// children followed by zeros. Both output the first 4 elements of the state.
+#[cfg(feature = "dev-curves")]
+impl MerkleHash<Goldilocks> for PoseidonGoldilocks {
+    fn hash_leaf(values: &[Goldilocks]) -> Digest {
+        let mut state = [Goldilocks::ZERO; WIDTH];
+        state[RATE] = Goldilocks::ONE;
+        for chunk in values.chunks(RATE) {
+            state[..chunk.len()].copy_from_slice(chunk);
+            state = permutation(state);
+        }
+        elements_digest(&state)
+    }
+
+    fn hash_node(left: &Digest, right: &Digest) -> Digest {
+        let mut state = [Goldilocks::ZERO; WIDTH];
+        state[..4].copy_from_slice(&digest_elements(left));
+        state[4..8].copy_from_slice(&digest_elements(right));
+        elements_digest(&permutation(state))
     }
 }
 

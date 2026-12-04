@@ -573,23 +573,25 @@ mod tests {
     use super::*;
     use crate::{
         poly::{Coeff, LagrangeCoeff, fri::coefficients},
-        transcript::CircuitTranscript,
+        transcript::{CircuitTranscript, TranscriptHash},
         utils::arithmetic::eval_polynomial,
     };
-
-    type T = CircuitTranscript<Blake2bState>;
 
     /// Opens two groups, one committed in Lagrange form, at two points, and
     /// checks that the proof verifies, and that a wrong evaluation or an
     /// altered byte of the proof is rejected.
-    fn roundtrip<F, const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>(k: u32)
+    fn roundtrip<F, H, const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>(k: u32)
     where
-        F: WithExtension + FieldEncoding + TranscriptField<Blake2bState> + Hash + Ord,
-        F::Ext: FieldEncoding + TranscriptField<Blake2bState>,
+        F: WithExtension + FieldEncoding + TranscriptField<H> + Hash + Ord,
+        F::Ext: FieldEncoding + TranscriptField<H>,
+        H: TranscriptHash + MerkleHash<F>,
+        FriCommitment: Hashable<H>,
     {
-        type S<const A: u32, const B: u32, const C: u32> = StirPCS<A, B, C>;
+        type S<const A: u32, const B: u32, const C: u32, D> = StirPCS<A, B, C, D>;
         let params =
-            <S<LOG_BLOWUP, LOG_FOLDING, POW_BITS> as PolynomialCommitmentScheme<F>>::gen_params(k);
+            <S<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H> as PolynomialCommitmentScheme<F>>::gen_params(
+                k,
+            );
         let random_poly = || (0..1 << k).map(|_| F::random(OsRng)).collect::<Vec<_>>();
         let poly = |values| Polynomial::<F, Coeff> {
             values,
@@ -604,13 +606,16 @@ mod tests {
         };
         let polys_b = [poly(coefficients(&lagrange_b))];
 
-        let commitment_a = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::commit_many(
+        let commitment_a = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>::commit_many(
             &params,
             &polys_a.iter().collect::<Vec<_>>(),
             &labels_a,
         );
-        let commitment_b =
-            S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::commit_many(&params, &[&lagrange_b], &labels_b);
+        let commitment_b = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>::commit_many(
+            &params,
+            &[&lagrange_b],
+            &labels_b,
+        );
 
         let [x, y] = [(); 2].map(|_| F::Ext::random(OsRng));
         let opened = [
@@ -622,11 +627,11 @@ mod tests {
         let evals: Vec<F::Ext> =
             opened.iter().map(|(_, polys, i, z)| eval_polynomial(&polys[*i], *z)).collect();
 
-        let mut transcript = T::init();
+        let mut transcript = CircuitTranscript::<H>::init();
         let queries: Vec<_> = (opened.iter())
             .map(|(labels, polys, i, z)| ProverQuery::new(labels, polys, *z, labels[*i].clone()))
             .collect();
-        S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::multi_open(&params, &queries, &mut transcript)
+        S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>::multi_open(&params, &queries, &mut transcript)
             .unwrap();
         let proof = transcript.finalize();
 
@@ -634,7 +639,7 @@ mod tests {
             let commitments = [&commitment_a, &commitment_a, &commitment_b, &commitment_a];
             let queries: Vec<_> = (opened.iter().zip(commitments).zip(evals))
                 .map(|(((labels, _, i, z), c), e)| {
-                    VerifierQuery::<F, S<LOG_BLOWUP, LOG_FOLDING, POW_BITS>>::new(
+                    VerifierQuery::<F, S<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>>::new(
                         *z,
                         c,
                         labels[*i].clone(),
@@ -642,8 +647,8 @@ mod tests {
                     )
                 })
                 .collect();
-            let mut transcript = T::init_from_bytes(proof);
-            S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::multi_prepare(k, &queries, &mut transcript)
+            let mut transcript = CircuitTranscript::<H>::init_from_bytes(proof);
+            S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS, H>::multi_prepare(k, &queries, &mut transcript)
                 .is_ok()
         };
 
@@ -663,16 +668,20 @@ mod tests {
 
     #[test]
     fn test_roundtrip_bls12_381() {
-        roundtrip::<midnight_curves::Fq, 1, 4, 8>(4);
+        roundtrip::<midnight_curves::Fq, Blake2bState, 1, 4, 8>(4);
     }
 
     #[cfg(feature = "dev-curves")]
     #[test]
     fn test_roundtrip_goldilocks() {
         use midnight_curves::goldilocks::Goldilocks;
-        roundtrip::<Goldilocks, 1, 1, 0>(11);
-        roundtrip::<Goldilocks, 1, 2, 4>(12);
-        roundtrip::<Goldilocks, 2, 3, 8>(14);
-        roundtrip::<Goldilocks, 3, 4, 16>(6);
+
+        use crate::transcript::PoseidonGoldilocks;
+        roundtrip::<Goldilocks, Blake2bState, 1, 1, 0>(11);
+        roundtrip::<Goldilocks, Blake2bState, 1, 2, 4>(12);
+        roundtrip::<Goldilocks, Blake2bState, 2, 3, 8>(14);
+        roundtrip::<Goldilocks, Blake2bState, 3, 4, 16>(6);
+        roundtrip::<Goldilocks, PoseidonGoldilocks, 1, 2, 4>(12);
+        roundtrip::<Goldilocks, PoseidonGoldilocks, 3, 4, 16>(9);
     }
 }

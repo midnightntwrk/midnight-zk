@@ -629,5 +629,12 @@ fn plonk_api() {
         let proof =
             create_proof::<Goldilocks, StirPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
         verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+
+        use midnight_proofs::transcript::PoseidonGoldilocks as P;
+        type S = StirPCS<1, 4, 16, P>;
+        let mut params = <S as PolynomialCommitmentScheme<Goldilocks>>::gen_params(K);
+        let pk = keygen::<Goldilocks, S>(&mut params);
+        let proof = create_proof::<Goldilocks, S, CircuitTranscript<P>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<P>>(&(), pk.get_vk(), &proof[..]);
     }
 }

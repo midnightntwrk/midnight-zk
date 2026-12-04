@@ -32,6 +32,8 @@ use midnight_curves::{
     fft::best_fft,
 };
 use rayon::prelude::*;
+#[cfg(feature = "dev-curves")]
+use {crate::transcript::PoseidonGoldilocks, midnight_curves::goldilocks::Goldilocks};
 
 use crate::{
     poly::{
@@ -125,6 +127,27 @@ impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for FriCommitment {
 
     fn read(buffer: &mut impl Read) -> io::Result<Self> {
         <Self as ProcessedSerdeObject>::read(buffer, SerdeFormat::Processed)
+    }
+}
+
+/// A commitment is absorbed as the elements of its root, which must be
+/// canonical.
+#[cfg(feature = "dev-curves")]
+impl Hashable<PoseidonGoldilocks> for FriCommitment {
+    fn to_input(&self) -> Vec<Goldilocks> {
+        merkle::digest_elements(&self.root).to_vec()
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        self.root.to_vec()
+    }
+
+    fn read(buffer: &mut impl Read) -> io::Result<Self> {
+        let commitment = <Self as ProcessedSerdeObject>::read(buffer, SerdeFormat::Processed)?;
+        match commitment.root.chunks(8).all(|c| Goldilocks::decode(c).is_some()) {
+            true => Ok(commitment),
+            false => Err(io::Error::other("Invalid Merkle digest encoding in proof")),
+        }
     }
 }
 
@@ -807,22 +830,22 @@ mod tests {
     use super::*;
     use crate::{
         poly::{Coeff, LagrangeCoeff},
-        transcript::CircuitTranscript,
+        transcript::{CircuitTranscript, TranscriptHash},
         utils::arithmetic::eval_polynomial,
     };
-
-    type T = CircuitTranscript<Blake2bState>;
 
     /// Opens two groups, one committed in Lagrange form, at two points, and
     /// checks that the proof verifies, and that a wrong evaluation or an
     /// altered byte of the proof is rejected.
-    fn roundtrip<F, const LOG_BLOWUP: u32>()
+    fn roundtrip<F, H, const LOG_BLOWUP: u32>()
     where
-        F: WithExtension + FieldEncoding + TranscriptField<Blake2bState> + Hash + Ord,
-        F::Ext: FieldEncoding + TranscriptField<Blake2bState>,
+        F: WithExtension + FieldEncoding + TranscriptField<H> + Hash + Ord,
+        F::Ext: FieldEncoding + TranscriptField<H>,
+        H: TranscriptHash + MerkleHash<F>,
+        FriCommitment: Hashable<H>,
     {
         let k = 4;
-        let params = <FriPCS<LOG_BLOWUP> as PolynomialCommitmentScheme<F>>::gen_params(k);
+        let params = <FriPCS<LOG_BLOWUP, H> as PolynomialCommitmentScheme<F>>::gen_params(k);
         let random_poly = || (0..1 << k).map(|_| F::random(OsRng)).collect::<Vec<_>>();
         let poly = |values| Polynomial::<F, Coeff> {
             values,
@@ -837,12 +860,12 @@ mod tests {
         };
         let polys_b = [poly(coefficients(&lagrange_b))];
 
-        let commitment_a = FriPCS::<LOG_BLOWUP>::commit_many(
+        let commitment_a = FriPCS::<LOG_BLOWUP, H>::commit_many(
             &params,
             &polys_a.iter().collect::<Vec<_>>(),
             &labels_a,
         );
-        let commitment_b = FriPCS::<LOG_BLOWUP>::commit_many(&params, &[&lagrange_b], &labels_b);
+        let commitment_b = FriPCS::<LOG_BLOWUP, H>::commit_many(&params, &[&lagrange_b], &labels_b);
 
         let [x, y] = [(); 2].map(|_| F::Ext::random(OsRng));
         let opened = [
@@ -854,22 +877,22 @@ mod tests {
         let evals: Vec<F::Ext> =
             opened.iter().map(|(_, polys, i, z)| eval_polynomial(&polys[*i], *z)).collect();
 
-        let mut transcript = T::init();
+        let mut transcript = CircuitTranscript::<H>::init();
         let queries: Vec<_> = (opened.iter())
             .map(|(labels, polys, i, z)| ProverQuery::new(labels, polys, *z, labels[*i].clone()))
             .collect();
-        FriPCS::<LOG_BLOWUP>::multi_open(&params, &queries, &mut transcript).unwrap();
+        FriPCS::<LOG_BLOWUP, H>::multi_open(&params, &queries, &mut transcript).unwrap();
         let proof = transcript.finalize();
 
         let verify = |proof: &[u8], evals: &[F::Ext]| {
             let commitments = [&commitment_a, &commitment_a, &commitment_b, &commitment_a];
             let queries: Vec<_> = (opened.iter().zip(commitments).zip(evals))
                 .map(|(((labels, _, i, z), c), e)| {
-                    VerifierQuery::<F, FriPCS<LOG_BLOWUP>>::new(*z, c, labels[*i].clone(), *e)
+                    VerifierQuery::<F, FriPCS<LOG_BLOWUP, H>>::new(*z, c, labels[*i].clone(), *e)
                 })
                 .collect();
-            let mut transcript = T::init_from_bytes(proof);
-            FriPCS::<LOG_BLOWUP>::multi_prepare(k, &queries, &mut transcript).is_ok()
+            let mut transcript = CircuitTranscript::<H>::init_from_bytes(proof);
+            FriPCS::<LOG_BLOWUP, H>::multi_prepare(k, &queries, &mut transcript).is_ok()
         };
 
         assert!(verify(&proof, &evals));
@@ -888,14 +911,15 @@ mod tests {
 
     #[test]
     fn test_roundtrip_bls12_381() {
-        roundtrip::<midnight_curves::Fq, 1>();
+        roundtrip::<midnight_curves::Fq, Blake2bState, 1>();
     }
 
     #[cfg(feature = "dev-curves")]
     #[test]
     fn test_roundtrip_goldilocks() {
-        roundtrip::<midnight_curves::goldilocks::Goldilocks, 1>();
-        roundtrip::<midnight_curves::goldilocks::Goldilocks, 2>();
-        roundtrip::<midnight_curves::goldilocks::Goldilocks, 3>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, Blake2bState, 1>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, Blake2bState, 2>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, Blake2bState, 3>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, PoseidonGoldilocks, 1>();
     }
 }

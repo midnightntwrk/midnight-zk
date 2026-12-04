@@ -1,9 +1,13 @@
 //! This module contains utilities and traits for dealing with Fiat-Shamir
 //! transcripts.
 mod implementors;
+#[cfg(feature = "dev-curves")]
+pub(crate) mod poseidon_goldilocks;
 use std::io::{self, Cursor, Read, Write};
 
 pub use implementors::Blake2b256;
+#[cfg(feature = "dev-curves")]
+pub use poseidon_goldilocks::PoseidonGoldilocks;
 
 /// Prefix to a prover's message soliciting a challenge
 const BLAKE2B_PREFIX_CHALLENGE: u8 = 0;
