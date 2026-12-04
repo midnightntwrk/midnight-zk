@@ -24,6 +24,8 @@
 //! the step input and of the S-box outputs. Their hints are the S-box inputs
 //! after the first one, followed by the cubes of all S-box inputs.
 
+mod sponge;
+
 use ff::Field;
 pub use midnight_curves::goldilocks::poseidon::{WIDTH, permutation};
 use midnight_curves::goldilocks::{
@@ -35,6 +37,9 @@ use midnight_proofs::{
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Expression, Fixed, Selector},
     poly::Rotation,
 };
+pub use sponge::{AssignedDigest, PoseidonGoldilocksSponge, RATE};
+
+use crate::field::AssignedNative;
 
 /// The number of partial rounds of every partial step.
 const PARTIAL_STEPS: [usize; 4] = [6, 6, 6, 4];
@@ -209,8 +214,8 @@ impl PoseidonGoldilocksChip {
     pub fn permute(
         &self,
         layouter: &mut impl Layouter<F>,
-        input: &[AssignedCell<F, F>; WIDTH],
-    ) -> Result<[AssignedCell<F, F>; WIDTH], Error> {
+        input: &[AssignedNative<F>; WIDTH],
+    ) -> Result<[AssignedNative<F>; WIDTH], Error> {
         let config = &self.config;
         layouter.assign_region(
             || "Poseidon permutation",
@@ -302,7 +307,12 @@ impl PoseidonGoldilocksChip {
                     output = self.assign_row(&mut region, &next, offset, WIDTH)?;
                     state = next;
                 }
-                Ok(output.try_into().unwrap())
+                Ok(output
+                    .into_iter()
+                    .map(AssignedNative::from_cell)
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap())
             },
         )
     }
@@ -360,6 +370,7 @@ mod tests {
                 },
             )?;
             let chip = PoseidonGoldilocksChip::new(config);
+            let input: Vec<_> = input.into_iter().map(AssignedNative::from_cell).collect();
             let output = chip.permute(&mut layouter, &input.try_into().unwrap())?;
             for (i, cell) in output.iter().enumerate() {
                 layouter.constrain_instance(cell.cell(), instance, i)?;

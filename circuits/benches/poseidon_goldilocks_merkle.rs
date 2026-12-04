@@ -6,12 +6,15 @@
 use blake2b_simd::State as Blake2bState;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use ff::Field;
-use midnight_circuits::hash::poseidon_goldilocks::{
-    PoseidonGoldilocksChip, PoseidonGoldilocksConfig, WIDTH, permutation,
+use midnight_circuits::{
+    field::AssignedNative,
+    hash::poseidon_goldilocks::{
+        PoseidonGoldilocksChip, PoseidonGoldilocksConfig, WIDTH, permutation,
+    },
 };
 use midnight_curves::{ff_ext::WithExtension, goldilocks::Goldilocks as F};
 use midnight_proofs::{
-    circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
+    circuit::{Layouter, SimpleFloorPlanner, Value},
     plonk::*,
     poly::{
         Rotation,
@@ -129,7 +132,7 @@ impl Circuit<F> for MerkleCircuit {
         let chip = PoseidonGoldilocksChip::new(config.poseidon.clone());
         let advice = config.advice;
         for (p, path) in self.paths.iter().enumerate() {
-            let mut node: Option<Vec<AssignedCell<F, F>>> = None;
+            let mut node: Option<Vec<AssignedNative<F>>> = None;
             let mut value = path.as_ref().map(|path| path.leaf);
             for level in 0..DEPTH {
                 let sibling = path.as_ref().map(|path| path.siblings[level]);
@@ -165,6 +168,7 @@ impl Circuit<F> for MerkleCircuit {
                                 let v = state.map(|s| s[i]);
                                 region.assign_advice(|| "input", advice[i], 1, || v)
                             })
+                            .map(|cell| cell.map(AssignedNative::from_cell))
                             .collect::<Result<Vec<_>, Error>>()
                     },
                 )?;

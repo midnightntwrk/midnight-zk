@@ -15,7 +15,7 @@
 //! **This scheme does not hide the committed polynomials**: each query reveals
 //! their evaluations at two points of the coset.
 
-pub(crate) mod merkle;
+pub mod merkle;
 
 use std::{
     collections::BTreeMap,
