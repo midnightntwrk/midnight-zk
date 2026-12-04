@@ -3,6 +3,8 @@
 //! Elements are stored in canonical form, as a `u64` smaller than `p`.
 //! Reduction uses `2^64 = 2^32 - 1 (mod p)` and `2^96 = -1 (mod p)`.
 
+pub mod poseidon;
+
 use core::{
     convert::TryInto,
     iter::{Product, Sum},
