@@ -6,7 +6,10 @@ use std::marker::PhantomData;
 use blake2b_simd::State as Blake2bState;
 use criterion::{BenchmarkId, Criterion};
 use group::ff::Field;
-use midnight_curves::{Bls12, Fq as Scalar};
+use midnight_curves::{
+    Bls12, Fq as Scalar,
+    ff_ext::{ExtensionField, WithExtension},
+};
 use midnight_proofs::{
     circuit::{Cell, Layouter, SimpleFloorPlanner, Value},
     plonk::*,
@@ -172,7 +175,7 @@ fn criterion_benchmark(c: &mut Criterion) {
         }
     }
 
-    impl<F: Field> Circuit<F> for MyCircuit<F> {
+    impl<F: WithExtension> Circuit<F> for MyCircuit<F> {
         type Config = PlonkConfig;
         type FloorPlanner = SimpleFloorPlanner;
         #[cfg(feature = "circuit-params")]
@@ -232,7 +235,8 @@ fn criterion_benchmark(c: &mut Criterion) {
         ) -> Result<(), Error> {
             let cs = StandardPlonk::new(config);
 
-            for _ in 0..((1 << (self.k - 1)) - 4) {
+            // The blinding rows grow with the degree of the challenge field.
+            for _ in 0..((1 << (self.k - 1)) - 4 * F::Ext::DEGREE) {
                 let a: Value<Rational<_>> = self.a.into();
                 let mut a_squared = Value::unknown();
                 let (a0, _, c0) = cs.raw_multiply(&mut layouter, || {
