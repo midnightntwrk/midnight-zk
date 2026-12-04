@@ -386,6 +386,7 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
     }
 
     fn multi_prepare<'com, T>(
+        _k: u32,
         queries: &[VerifierQuery<'com, E::Fr, KZGCommitmentScheme<E>>],
         transcript: &mut T,
     ) -> Result<DualMSM<E>, Error>
@@ -643,7 +644,7 @@ mod tests {
         // input: the verifier rejects it rather than panicking.
         let mut transcript = CircuitTranscript::<Blake2bState>::init();
         assert!(matches!(
-            KZGCommitmentScheme::<Bls12>::multi_prepare(&[query], &mut transcript),
+            KZGCommitmentScheme::<Bls12>::multi_prepare(0, &[query], &mut transcript),
             Err(crate::poly::Error::OpeningError)
         ));
     }
@@ -728,7 +729,7 @@ mod tests {
         };
 
         let result =
-            KZGCommitmentScheme::multi_prepare(&queries.collect::<Vec<_>>(), &mut transcript)
+            KZGCommitmentScheme::multi_prepare(0, &queries.collect::<Vec<_>>(), &mut transcript)
                 .unwrap();
 
         if should_fail {

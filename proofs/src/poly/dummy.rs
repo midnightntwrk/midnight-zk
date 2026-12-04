@@ -118,6 +118,7 @@ impl<F: WithExtension> PolynomialCommitmentScheme<F> for DummyPCS {
     }
 
     fn multi_prepare<'com, T>(
+        _k: u32,
         _queries: &[VerifierQuery<'com, F, Self>],
         transcript: &mut T,
     ) -> Result<DummyGuard, Error>

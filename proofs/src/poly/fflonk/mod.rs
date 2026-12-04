@@ -242,6 +242,7 @@ where
     }
 
     fn multi_prepare<'com, T>(
+        k: u32,
         queries: &[VerifierQuery<'com, F, Self>],
         transcript: &mut T,
     ) -> Result<Self::VerificationGuard, Error>
@@ -302,7 +303,7 @@ where
             }
         }
 
-        PCS::multi_prepare(&inner_queries, transcript)
+        PCS::multi_prepare(k + LOG2_T_MAX, &inner_queries, transcript)
     }
 }
 
@@ -373,7 +374,7 @@ mod tests {
                 VerifierQuery::new(p, &commitment, labels[0].clone(), evals[0]),
                 VerifierQuery::new(q, &commitment, labels[1].clone(), evals[1]),
             ];
-            let guard = PCS::multi_prepare(&queries, &mut transcript).unwrap();
+            let guard = PCS::multi_prepare(k, &queries, &mut transcript).unwrap();
             transcript.assert_empty().unwrap();
             guard.verify(&params.verifier_params()).unwrap();
         }
@@ -399,7 +400,7 @@ mod tests {
             VerifierQuery::new(x, &commitment, labels[0].clone(), Fq::ZERO),
         ];
         let mut transcript = CircuitTranscript::<Blake2bState>::init();
-        let result = PCS::multi_prepare(&queries, &mut transcript);
+        let result = PCS::multi_prepare(k, &queries, &mut transcript);
         assert!(matches!(result, Err(Error::DuplicatedQuery)));
     }
 

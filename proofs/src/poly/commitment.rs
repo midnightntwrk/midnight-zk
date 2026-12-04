@@ -171,9 +171,11 @@ pub trait PolynomialCommitmentScheme<F: WithExtension>: Clone + Debug {
         n * Self::Commitment::default().byte_length(SerdeFormat::Processed)
     }
 
-    /// Verify an multi-opening proof for a given set of [VerifierQuery]'s.
+    /// Verify an multi-opening proof for a given set of [VerifierQuery]'s, on
+    /// polynomials of degree strictly less than `2^k`.
     /// The function fails if the transcript has trailing bytes.
     fn multi_prepare<'com, T>(
+        k: u32,
         verifier_query: &[VerifierQuery<'com, F, Self>],
         transcript: &mut T,
     ) -> Result<Self::VerificationGuard, Error>
