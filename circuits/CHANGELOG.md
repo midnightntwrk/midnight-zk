@@ -7,6 +7,9 @@ We use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 * PATCH: Incremented on minor changes and bug fixes that do not alter the VKs
 
 ## [Unreleased]
+### Fixed
+* `Base64VarInstructions::base64_from_vec` constrains the length of its input to be a multiple of 4, as `assign_var_base64` does [#738](https://github.com/midnightntwrk/midnight-zk/pull/738)
+* `Base64VarInstructions::var_decode_base64` and `var_decode_base64url` decode padded inputs for every chunk size `A`, not only `A = 4`: the padding is looked for in the group of 4 characters that ends the payload instead of the one that ends the buffer [#738](https://github.com/midnightntwrk/midnight-zk/pull/738)
 
 ## [8.0.0-rc.2]
 ### Added

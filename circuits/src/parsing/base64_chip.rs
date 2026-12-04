@@ -38,7 +38,7 @@ use crate::{
         base64::{Base64VarInstructions, Base64Vec},
     },
     types::{AssignedByte, AssignedVector, InnerValue},
-    utils::ComposableChip,
+    utils::{ComposableChip, util::fe_to_u64},
     vec::vector_gadget::VectorGadget,
 };
 
@@ -140,27 +140,9 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
         layouter: &mut impl Layouter<F>,
         value: Value<Vec<u8>>,
     ) -> Result<Base64Vec<F, M, A>, Error> {
-        let ng = &self.native_gadget;
-
-        let vec =
-            self.vector_gadget
-                .assign_with_filler(layouter, value.clone(), Some(ALT_PAD as u8))?;
-
-        //  A base64 string length must be multiple of 4.
-        let q = {
-            let q = value.map(|v| {
-                assert_eq!(v.len() % 4, 0);
-                F::from(v.len() as u64 / 4)
-            });
-            ng.assign_lower_than_fixed(layouter, q, &((M / 4 + 1) as u128).into())?
-        };
-
-        let check = ng.linear_combination(
-            layouter,
-            &[(F::from(4u64), q), (-F::ONE, vec.len().clone())],
-            F::ZERO,
-        )?;
-        ng.assert_zero(layouter, &check)?;
+        value.assert_if_known(|v| v.len() % 4 == 0);
+        let vec = self.vector_gadget.assign_with_filler(layouter, value, Some(ALT_PAD as u8))?;
+        self.assert_len_multiple_of_4::<M>(layouter, vec.len())?;
 
         Ok(Base64Vec(vec))
     }
@@ -173,6 +155,7 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
         let ng = &self.native_gadget;
         let vg = &self.vector_gadget;
         let filler = ng.assign_fixed(layouter, ALT_PAD as u8)?;
+        self.assert_len_multiple_of_4::<M>(layouter, vec.len())?;
         let (flags, _limits) = vg.padding_flag(layouter, vec)?;
         let result = vec
             .buffer()
@@ -229,8 +212,40 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
         )?;
         self.native_gadget.assert_zero(layouter, &check)?;
 
-        // Compute decoded buffer.
-        let out_buffer = self.decode_base64(layouter, b64_input.0.buffer(), true)?;
+        // Compute decoded buffer. Only the last group of 4 characters of the
+        // payload may contain padding. It ends at `end`, in the last A-chunk of
+        // the buffer (the filler after the payload is shorter than A).
+        let ng = &self.native_gadget;
+        let end = if A == 4 {
+            None // The payload always ends the buffer.
+        } else {
+            Some(self.vector_gadget.get_limits(layouter, &b64_input.0)?.1)
+        };
+        let mut out_buffer = Vec::with_capacity(M_OUT);
+        for (i, group) in b64_input.0.buffer().chunks(4).enumerate() {
+            let group: &B64Chunk<F> = group.try_into().expect("Chunk of length 4.");
+            let group_end = 4 * (i + 1);
+            let group = if group_end + A <= M {
+                group.clone()
+            } else {
+                let padded = self.process_padded_chunk(layouter, group)?;
+                match &end {
+                    None => padded,
+                    Some(end) => {
+                        let is_last =
+                            ng.is_equal_to_fixed(layouter, end, F::from(group_end as u64))?;
+                        [
+                            group[0].clone(),
+                            group[1].clone(),
+                            ng.select(layouter, &is_last, &padded[2], &group[2])?,
+                            ng.select(layouter, &is_last, &padded[3], &group[3])?,
+                        ]
+                    }
+                }
+            };
+            let values = self.base64_to_val_chunk(layouter, &group)?;
+            out_buffer.extend(self.val_to_ascii_chunk(layouter, &values)?);
+        }
 
         Ok(AssignedVector::new(
             Box::new(out_buffer.try_into().unwrap()),
@@ -240,6 +255,23 @@ impl<F: CircuitField, const M: usize, const A: usize> Base64VarInstructions<F, M
 }
 
 impl<F: CircuitField> Base64Chip<F> {
+    /// Asserts that `len` (at most `M`) is a multiple of 4.
+    fn assert_len_multiple_of_4<const M: usize>(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        len: &AssignedNative<F>,
+    ) -> Result<(), Error> {
+        let ng = &self.native_gadget;
+        let q = len.value().map(|l| F::from(fe_to_u64(*l) / 4));
+        let q = ng.assign_lower_than_fixed(layouter, q, &((M / 4 + 1) as u128).into())?;
+        let check = ng.linear_combination(
+            layouter,
+            &[(F::from(4u64), q), (-F::ONE, len.clone())],
+            F::ZERO,
+        )?;
+        ng.assert_zero(layouter, &check)
+    }
+
     /// Converts a Base64URL encoded strig into a Base64 sstring.
     /// It does so by substituting '-' for '+' and '_' for '/',
     /// leaving the rest of characters unchanged.
@@ -493,6 +525,8 @@ mod tests {
         input: Vec<u8>,  // base64 encoded string
         output: Vec<u8>, // decoded string
         options: TestOptions,
+        // Chunk size A = 64 instead of 4 in variable-length tests.
+        a64: bool,
         _marker: PhantomData<F>,
     }
 
@@ -520,6 +554,7 @@ mod tests {
                 input: input.to_vec(),
                 output: padded_out,
                 options,
+                a64: false,
                 _marker: PhantomData,
             }
         }
@@ -539,6 +574,7 @@ mod tests {
                     url_safe: false,
                     variable: false,
                 },
+                a64: false,
                 _marker: PhantomData,
             }
         }
@@ -570,7 +606,17 @@ mod tests {
             let vg = VectorGadget::new(&ng);
             let b64_chip = Base64Chip::new(&config.1, &ng);
 
-            if options.variable {
+            if options.variable && self.a64 {
+                // Variable length, A = 64.
+                let assigned_in_var: Base64Vec<F, 1024, 64> =
+                    b64_chip.assign_var_base64(&mut layouter, Value::known(self.input.clone()))?;
+                let ret_var: AssignedVector<F, AssignedByte<F>, 768, 48> = if options.url_safe {
+                    b64_chip.var_decode_base64url(&mut layouter, &assigned_in_var)
+                } else {
+                    b64_chip.var_decode_base64(&mut layouter, &assigned_in_var)
+                }?;
+                vg.assert_equal_to_fixed(&mut layouter, &ret_var, self.output.clone())?;
+            } else if options.variable {
                 // Variable length.
                 let assigned_in_var: Base64Vec<F, 1024, 4> =
                     b64_chip.assign_var_base64(&mut layouter, Value::known(self.input.clone()))?;
@@ -758,5 +804,38 @@ Deep roots are not reached by the frost.
         };
 
         assert_eq!(prover.verify(), Ok(()));
+    }
+
+    #[test]
+    fn test_b64chip_variable_a64() {
+        let options = TestOptions {
+            input_pad: true,
+            url_safe: true,
+            variable: true,
+        };
+        // The padded group ends in the middle of a 64-chunk.
+        let mut circuit = TestCircuit::<Fp>::new(
+            b"VVJMU2FmZSB0ZXN0OiA_Pz8gPz8-Lg==",
+            b"URLSafe test: ??? ??>.",
+            options,
+        );
+        circuit.a64 = true;
+        let prover = MockProver::run(&circuit, vec![vec![], vec![]]).unwrap();
+        assert_eq!(prover.verify(), Ok(()));
+    }
+
+    // Padding in a group of the last chunk that does not end the payload is
+    // decoded as plain characters, so `=` is rejected.
+    #[test]
+    #[should_panic(expected = "Valid base64 character.")]
+    fn test_b64chip_variable_a64_inner_padding() {
+        let options = TestOptions {
+            input_pad: true,
+            url_safe: false,
+            variable: true,
+        };
+        let mut circuit = TestCircuit::<Fp>::new(b"QQ==QUFB", b"A\0\0AAA", options);
+        circuit.a64 = true;
+        MockProver::run(&circuit, vec![vec![], vec![]]).unwrap();
     }
 }
