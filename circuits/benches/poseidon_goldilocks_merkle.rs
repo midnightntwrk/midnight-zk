@@ -9,7 +9,7 @@ use ff::Field;
 use midnight_circuits::hash::poseidon_goldilocks::{
     PoseidonGoldilocksChip, PoseidonGoldilocksConfig, WIDTH, permutation,
 };
-use midnight_curves::goldilocks::Goldilocks as F;
+use midnight_curves::{ff_ext::WithExtension, goldilocks::Goldilocks as F};
 use midnight_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
     plonk::*,
@@ -20,7 +20,10 @@ use midnight_proofs::{
         fri::FriPCS,
         stir::StirPCS,
     },
-    transcript::{CircuitTranscript, Hashable, Transcript},
+    transcript::{
+        CircuitTranscript, Hashable, PoseidonGoldilocks, Transcript, TranscriptField,
+        TranscriptHash,
+    },
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -178,9 +181,11 @@ impl Circuit<F> for MerkleCircuit {
     }
 }
 
-fn bench_scheme<PCS>(c: &mut Criterion, name: &str)
+fn bench_scheme<PCS, H>(c: &mut Criterion, name: &str)
 where
-    PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<Blake2bState>>,
+    PCS: PolynomialCommitmentScheme<F, Commitment: Hashable<H>>,
+    H: TranscriptHash,
+    F: TranscriptField<H> + WithExtension<Ext: TranscriptField<H>>,
 {
     let mut rng = ChaCha8Rng::seed_from_u64(0);
     for (num_paths, k) in [(1, 10), (4, 12), (16, 14), (64, 16)] {
@@ -194,7 +199,7 @@ where
         let vk = keygen_vk_with_k(&params, &circuit.without_witnesses(), k).unwrap();
         let pk = keygen_pk(vk, &circuit.without_witnesses()).unwrap();
         let prove = || {
-            let mut transcript = CircuitTranscript::<Blake2bState>::init();
+            let mut transcript = CircuitTranscript::<H>::init();
             let rng = ChaCha8Rng::seed_from_u64(1);
             create_proof::<F, PCS, _, _>(
                 &params,
@@ -215,7 +220,7 @@ where
         );
         let verifier_params = PCS::get_verifier_params(&params);
         let verify = || {
-            let mut transcript = CircuitTranscript::<Blake2bState>::init_from_bytes(&proof);
+            let mut transcript = CircuitTranscript::<H>::init_from_bytes(&proof);
             let guard = prepare::<F, PCS, _>(pk.get_vk(), &[], &[&roots], &mut transcript);
             assert!(guard.unwrap().verify(&verifier_params).is_ok());
         };
@@ -234,12 +239,17 @@ where
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
-    bench_scheme::<DummyPCS>(c, "dummy");
-    bench_scheme::<FriPCS<1>>(c, "FRI-rate-1/2");
-    bench_scheme::<FriPCS<3>>(c, "FRI-rate-1/8");
-    bench_scheme::<StirPCS<1>>(c, "STIR-rate-1/2");
-    bench_scheme::<StirPCS<2>>(c, "STIR-rate-1/4");
-    bench_scheme::<StirPCS<3>>(c, "STIR-rate-1/8");
+    type B = Blake2bState;
+    type P = PoseidonGoldilocks;
+    bench_scheme::<DummyPCS, B>(c, "dummy");
+    bench_scheme::<FriPCS<1>, B>(c, "FRI-rate-1/2");
+    bench_scheme::<FriPCS<3>, B>(c, "FRI-rate-1/8");
+    bench_scheme::<StirPCS<1>, B>(c, "STIR-rate-1/2");
+    bench_scheme::<StirPCS<2>, B>(c, "STIR-rate-1/4");
+    bench_scheme::<StirPCS<3>, B>(c, "STIR-rate-1/8");
+    bench_scheme::<StirPCS<4>, B>(c, "STIR-rate-1/16");
+    bench_scheme::<StirPCS<3, 4, 16, P>, P>(c, "STIR-Poseidon-rate-1/8");
+    bench_scheme::<StirPCS<4, 4, 16, P>, P>(c, "STIR-Poseidon-rate-1/16");
 }
 
 criterion_group!(benches, criterion_benchmark);
