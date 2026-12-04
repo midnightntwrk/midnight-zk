@@ -1516,49 +1516,64 @@ impl<F: CircuitField> FromScratch<F> for NativeGadget<F> {
 
 #[cfg(test)]
 mod tests {
-    use midnight_curves::Fq as BlsScalar;
-
     use super::*;
     use crate::instructions::{bitwise, comparison, decomposition, division, range_check};
 
-    macro_rules! test {
-        ($module:ident, $operation:ident) => {
-            #[test]
-            fn $operation() {
-                $module::tests::$operation::<
-                    BlsScalar,
-                    AssignedNative<BlsScalar>,
-                    NativeGadget<BlsScalar>,
-                    NativeGadget<BlsScalar>,
-                >("native_gadget_bls");
+    macro_rules! tests_for {
+        ($F:ty, $name:expr) => {
+            macro_rules! test {
+                ($module:ident, $operation:ident) => {
+                    #[test]
+                    fn $operation() {
+                        $module::tests::$operation::<
+                            $F,
+                            AssignedNative<$F>,
+                            NativeGadget<$F>,
+                            NativeGadget<$F>,
+                        >($name);
+                    }
+                };
             }
+
+            test!(decomposition, test_bit_decomposition);
+            test!(decomposition, test_byte_decomposition);
+            test!(decomposition, test_sgn0);
+
+            macro_rules! test {
+                ($module:ident, $operation:ident) => {
+                    #[test]
+                    fn $operation() {
+                        $module::tests::$operation::<$F, AssignedNative<$F>, NativeGadget<$F>>(
+                            $name,
+                        );
+                    }
+                };
+            }
+
+            test!(division, test_div_rem);
+            test!(bitwise, test_band);
+            test!(bitwise, test_bor);
+            test!(bitwise, test_bxor);
         };
     }
 
-    test!(decomposition, test_bit_decomposition);
-    test!(decomposition, test_byte_decomposition);
-    test!(decomposition, test_sgn0);
+    mod bls {
+        use super::*;
+        tests_for!(midnight_curves::Fq, "native_gadget_bls");
 
-    macro_rules! test {
-        ($module:ident, $operation:ident) => {
-            #[test]
-            fn $operation() {
-                $module::tests::$operation::<
-                    BlsScalar,
-                    AssignedNative<BlsScalar>,
-                    NativeGadget<BlsScalar>,
-                >("native_gadget_bls");
-            }
-        };
+        // These tests use 64-bit bounds, beyond the Goldilocks field.
+        test!(comparison, test_lower_and_greater);
+        test!(comparison, test_assert_bounded_element);
+        test!(range_check, test_assert_lower_than_fixed);
+        test!(bitwise, test_bnot);
     }
 
-    test!(comparison, test_lower_and_greater);
-    test!(comparison, test_assert_bounded_element);
-    test!(range_check, test_assert_lower_than_fixed);
-    test!(division, test_div_rem);
-
-    test!(bitwise, test_band);
-    test!(bitwise, test_bor);
-    test!(bitwise, test_bxor);
-    test!(bitwise, test_bnot);
+    #[cfg(feature = "dev-curves")]
+    mod goldilocks {
+        use super::*;
+        tests_for!(
+            midnight_curves::goldilocks::Goldilocks,
+            "native_gadget_goldilocks"
+        );
+    }
 }

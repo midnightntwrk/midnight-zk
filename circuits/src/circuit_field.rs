@@ -320,6 +320,10 @@ impl_circuit_field_le!(midnight_curves::bn256::Fq, 32);
 #[cfg(feature = "dev-curves")]
 impl_circuit_field_le!(midnight_curves::bn256::Fr, 32);
 
+// Goldilocks field - 64 bits, 8 bytes.
+#[cfg(feature = "dev-curves")]
+impl_circuit_field_le!(midnight_curves::goldilocks::Goldilocks, 8);
+
 #[cfg(test)]
 mod tests {
     use ff::Field;
