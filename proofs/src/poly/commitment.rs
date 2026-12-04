@@ -155,6 +155,7 @@ pub trait PolynomialCommitmentScheme<F: WithExtension>: Clone + Debug {
     ) -> Result<(), Error>
     where
         F: TranscriptField<T::Hash> + Hash + Ord,
+        F::Ext: TranscriptField<T::Hash>,
         Self::Commitment: Hashable<T::Hash>,
         T: Transcript;
 
@@ -181,6 +182,7 @@ pub trait PolynomialCommitmentScheme<F: WithExtension>: Clone + Debug {
     ) -> Result<Self::VerificationGuard, Error>
     where
         F: TranscriptField<T::Hash> + Hash + Ord,
+        F::Ext: TranscriptField<T::Hash>,
         Self::Commitment: Hashable<T::Hash> + 'com,
         T: Transcript;
 }
