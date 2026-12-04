@@ -413,12 +413,15 @@ pub(crate) fn deserialize_commitment<R: Read>(
     })
 }
 
+/// The coefficients of the polynomials of every group.
+pub(crate) type Groups<'com, F> = Vec<Vec<&'com [F]>>;
+
 /// The coefficients of the polynomials of the groups of `queries`, in the
 /// order of their labels, which the verifier can reproduce from the
 /// commitments, and the log of their common length.
 pub(crate) fn prover_groups<'com, F: WithExtension>(
     queries: &[ProverQuery<'com, F>],
-) -> Result<(Vec<Vec<&'com [F]>>, u32), Error> {
+) -> Result<(Groups<'com, F>, u32), Error> {
     let mut groups = BTreeMap::new();
     for q in queries {
         if !q.group_labels.contains(&q.label) {
