@@ -157,43 +157,62 @@ impl MerkleTree {
     }
 }
 
-/// Whether the digests returned by `sibling`, in the order of
-/// [`MerkleTree::multi_path`], authenticate `leaves`, pairs of an index and a
-/// digest with distinct and increasing indices, in the tree of depth `depth`
-/// and root `root`.
-pub fn verify_multi_path<F, H: MerkleHash<F>>(
-    root: &Digest,
+/// The root determined by `leaves`, the digests of distinct increasing
+/// indices of a tree of depth `depth`, and the siblings of
+/// [`MerkleTree::multi_path`] given by `sibling`, with the full path of every
+/// leaf. `None` if the indices are not increasing or a sibling is missing.
+pub fn expand_multi_path<F, H: MerkleHash<F>>(
     depth: u32,
-    mut leaves: Vec<(usize, Digest)>,
+    leaves: &[(usize, Digest)],
     mut sibling: impl FnMut() -> Option<Digest>,
-) -> bool {
+) -> Option<(Digest, Vec<Vec<Digest>>)> {
     if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
-        return false;
+        return None;
     }
+    let mut paths = vec![vec![]; leaves.len()];
+    // Every node with the leaves below it.
+    let mut nodes: Vec<_> =
+        leaves.iter().enumerate().map(|(j, (i, d))| (*i, *d, vec![j])).collect();
     for _ in 0..depth {
-        let mut i = 0;
-        let mut parents = Vec::with_capacity(leaves.len());
-        while i < leaves.len() {
-            let (index, node) = leaves[i];
-            let parent = match leaves.get(i + 1) {
-                Some((next, right)) if index & 1 == 0 && *next == index + 1 => {
-                    i += 1;
-                    H::hash_node(&node, right)
+        let mut parents = Vec::with_capacity(nodes.len());
+        let mut it = nodes.into_iter().peekable();
+        while let Some((index, node, below)) = it.next() {
+            let (left, right, mut below) = match it.peek() {
+                Some((next, ..)) if index & 1 == 0 && *next == index + 1 => {
+                    let (_, right, right_below) = it.next().unwrap();
+                    below.iter().for_each(|j| paths[*j].push(right));
+                    right_below.iter().for_each(|j| paths[*j].push(node));
+                    (node, right, [below, right_below].concat())
                 }
                 _ => {
-                    let Some(s) = sibling() else { return false };
+                    let s = sibling()?;
+                    below.iter().for_each(|j| paths[*j].push(s));
                     match index & 1 {
-                        0 => H::hash_node(&node, &s),
-                        _ => H::hash_node(&s, &node),
+                        0 => (node, s, below),
+                        _ => (s, node, below),
                     }
                 }
             };
-            parents.push((index >> 1, parent));
-            i += 1;
+            below.sort_unstable();
+            parents.push((index >> 1, H::hash_node(&left, &right), below));
         }
-        leaves = parents;
+        nodes = parents;
     }
-    leaves == [(0, *root)]
+    match nodes.as_slice() {
+        [(0, root, _)] => Some((*root, paths)),
+        _ => None,
+    }
+}
+
+/// Whether `leaves` and the siblings given by `sibling` determine `root`, as
+/// in [`expand_multi_path`].
+pub fn verify_multi_path<F, H: MerkleHash<F>>(
+    root: &Digest,
+    depth: u32,
+    leaves: Vec<(usize, Digest)>,
+    sibling: impl FnMut() -> Option<Digest>,
+) -> bool {
+    expand_multi_path::<F, H>(depth, &leaves, sibling).is_some_and(|(r, _)| r == *root)
 }
 
 /// Whether `path` authenticates `leaf` as leaf `index` of the tree of root
@@ -264,6 +283,12 @@ mod tests {
             wrong[0] ^= 1;
             wrong.sort();
             assert!(wrong.windows(2).any(|w| w[0] == w[1]) || !verify(&wrong, &proof));
+            let opened: Vec<_> = indices.iter().map(|&i| (i, leaves[i])).collect();
+            let mut siblings = proof.iter().copied();
+            let (_, paths) = expand_multi_path::<F, H>(4, &opened, || siblings.next()).unwrap();
+            for (&i, path) in indices.iter().zip(paths) {
+                assert_eq!(path, tree.path(i));
+            }
         }
         assert_eq!(tree.multi_path(&(0..16).collect::<Vec<_>>()).len(), 0);
         assert_eq!(tree.multi_path(&[0, 15]).len(), 6);
