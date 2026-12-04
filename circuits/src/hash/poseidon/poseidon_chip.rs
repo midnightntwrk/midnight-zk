@@ -75,7 +75,7 @@ pub struct PoseidonConfig<F: PoseidonField> {
     /// assumes that the first `WIDTH` columns of `register_cols` are the (first
     /// `WIDTH`) columns where `native_chip::add_constants_in_region` assigns
     /// its result. An assertion is checking this assumption in
-    /// `PoseidonChip::permutation` in debug mode.
+    /// `PoseidonChip::permutation`.
     register_cols: [Column<Advice>; NB_POSEIDON_ADVICE_COLS],
 
     /// Fixed columns, one for each register column (their content will be
@@ -88,6 +88,8 @@ pub struct PoseidonConfig<F: PoseidonField> {
 }
 
 /// Chip for Poseidon operations.
+///
+/// Hashing the empty input returns 0, without applying any permutation.
 #[derive(Clone, Debug)]
 pub struct PoseidonChip<F: PoseidonField> {
     config: PoseidonConfig<F>,

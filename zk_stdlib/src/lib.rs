@@ -689,7 +689,9 @@ impl ZkStdLib {
     /// (0..7u64).for_each(|i| mmr.append(F::from(i)));
     ///
     /// let mmr_gadget = chip.mmr();
-    /// let state = mmr_gadget.assign(layouter, Value::known(mmr.state()))?;
+    /// // A privately assigned state is a free witness: bind it (here as a
+    /// // constant, e.g. a public input in practice) or the claims are vacuous.
+    /// let state = mmr_gadget.assign_fixed(layouter, mmr.state())?;
     /// let elem: AssignedNative<F> = chip.assign(layouter, Value::known(F::from(3)))?;
     /// let proof =
     ///     mmr_gadget.assign_membership_proof(layouter, Value::known(mmr.prove_membership(3)))?;
@@ -839,8 +841,9 @@ impl ZkStdLib {
     /// # });
     /// ```
     ///
-    /// Setting `n > (F::NUM_BITS - 1) / 2` will result in a compile-time
-    /// error.
+    /// # Panics
+    ///
+    /// If `n > F::NUM_BITS - 2` (`MAX_BOUND_IN_BITS` of the native gadget).
     pub fn lower_than(
         &self,
         layouter: &mut impl Layouter<F>,

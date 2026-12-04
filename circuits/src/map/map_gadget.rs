@@ -47,6 +47,11 @@ where
 
 #[derive(Clone, Debug)]
 /// Gadget for proving `insert` and `get` instructions in a map.
+///
+/// The path of a key is the low 128 bits of `H(key, 0)`, and leaves do not
+/// bind their key. Two keys colliding on these bits (about 2^64 work) share
+/// their value, so this gadget offers 64 bits of security against a prover
+/// who chooses the keys.
 pub struct MapGadget<F, N, H>
 where
     F: CircuitField,

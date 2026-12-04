@@ -54,6 +54,10 @@ where
     type MapCPU: MapCPU<F, AssignedKey::Element, AssignedValue::Element>;
 
     /// Initializes a new in-circuit map from the given off-circuit map.
+    ///
+    /// The succinct representation is assigned as a free witness: `get` and
+    /// `insert` only prove statements relative to it, so the caller must bind
+    /// it (e.g. as a public input, or to a previously computed value).
     fn init(
         &mut self,
         layouter: &mut impl Layouter<F>,
