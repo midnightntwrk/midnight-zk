@@ -588,4 +588,31 @@ fn plonk_api() {
             create_proof::<Goldilocks, DummyPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
         verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
     }
+
+    #[cfg(feature = "fri")]
+    {
+        use midnight_proofs::poly::fri::FriPCS;
+        bad_keys!(Scalar, FriPCS);
+
+        let mut params = <FriPCS as PolynomialCommitmentScheme<Scalar>>::gen_params(K);
+        let pk = keygen::<Scalar, FriPCS>(&mut params);
+        let proof =
+            create_proof::<Scalar, FriPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+    }
+
+    #[cfg(all(feature = "fri", feature = "dev-curves"))]
+    {
+        use midnight_curves::goldilocks::Goldilocks;
+        use midnight_proofs::poly::fri::FriPCS;
+        // Challenges in a quadratic extension double the blinding rows.
+        const K: u32 = 6;
+        bad_keys!(Goldilocks, FriPCS);
+
+        let mut params = <FriPCS as PolynomialCommitmentScheme<Goldilocks>>::gen_params(K);
+        let pk = keygen::<Goldilocks, FriPCS>(&mut params);
+        let proof =
+            create_proof::<Goldilocks, FriPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+    }
 }
