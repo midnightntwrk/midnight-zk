@@ -29,6 +29,8 @@ pub mod fflonk;
 /// An unsound polynomial commitment scheme, for benchmarking
 #[cfg(feature = "dummy-pcs")]
 pub mod dummy;
+#[cfg(feature = "fri")]
+pub mod fri;
 
 pub mod commitment;
 

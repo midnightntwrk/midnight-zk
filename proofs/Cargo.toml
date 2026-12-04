@@ -87,5 +87,9 @@ bench-internal = ["criterion"]
 # nothing and accepts every opening, for measuring the cost of the real ones.
 dummy-pcs = []
 
+# Feature to expose the FRI polynomial commitment scheme, which does not yet
+# provide zero knowledge.
+fri = []
+
 [lib]
 bench = false
