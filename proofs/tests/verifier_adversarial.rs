@@ -159,6 +159,14 @@ impl Transcript for InjectingTranscript {
         unimplemented!("only reads proofs")
     }
 
+    fn read_unabsorbed<T: Hashable<State>>(&mut self) -> io::Result<T> {
+        self.inner.read_unabsorbed()
+    }
+
+    fn write_unabsorbed<T: Hashable<State>>(&mut self, _: &T) -> io::Result<()> {
+        unimplemented!("only reads proofs")
+    }
+
     fn finalize(self) -> Vec<u8> {
         self.inner.finalize()
     }

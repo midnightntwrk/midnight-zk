@@ -100,6 +100,12 @@ pub trait Transcript: Clone {
     /// Write a hashable element `T` to the proof and the transcript.
     fn write<T: Hashable<Self::Hash>>(&mut self, input: &T) -> io::Result<()>;
 
+    /// Read a hashable element `T` from the prover, without absorbing it.
+    fn read_unabsorbed<T: Hashable<Self::Hash>>(&mut self) -> io::Result<T>;
+
+    /// Write a hashable element `T` to the proof, without absorbing it.
+    fn write_unabsorbed<T: Hashable<Self::Hash>>(&mut self, input: &T) -> io::Result<()>;
+
     /// Returns the buffer with the proof.
     fn finalize(self) -> Vec<u8>;
 
@@ -160,8 +166,15 @@ impl<H: TranscriptHash> Transcript for CircuitTranscript<H> {
 
     fn write<T: Hashable<H>>(&mut self, input: &T) -> io::Result<()> {
         self.common(input)?;
-        let bytes = input.to_bytes();
-        self.buffer.write_all(&bytes)
+        self.write_unabsorbed(input)
+    }
+
+    fn read_unabsorbed<T: Hashable<H>>(&mut self) -> io::Result<T> {
+        T::read(&mut self.buffer)
+    }
+
+    fn write_unabsorbed<T: Hashable<H>>(&mut self, input: &T) -> io::Result<()> {
+        self.buffer.write_all(&input.to_bytes())
     }
 
     fn finalize(self) -> Vec<u8> {

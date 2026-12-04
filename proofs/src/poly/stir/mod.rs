@@ -256,6 +256,26 @@ where
     Ok(pow_valid::<F, H>(&seed, nonce, bits))
 }
 
+/// Writes a Merkle sibling to the proof, without absorbing it: the openings
+/// of the query phase are determined by the absorbed roots.
+fn write_sibling<T>(transcript: &mut T, root: Digest) -> io::Result<()>
+where
+    FriCommitment: Hashable<T::Hash>,
+    T: Transcript,
+{
+    let labels = vec![];
+    transcript.write_unabsorbed(&FriCommitment { root, labels })
+}
+
+/// Reads a Merkle sibling written by [`write_sibling`].
+fn read_sibling<T>(transcript: &mut T) -> io::Result<Digest>
+where
+    FriCommitment: Hashable<T::Hash>,
+    T: Transcript,
+{
+    Ok(transcript.read_unabsorbed::<FriCommitment>()?.root)
+}
+
 /// Samples `num` positions below `2^bits`, and returns the distinct ones in
 /// increasing order.
 fn sample_positions<F, T>(transcript: &mut T, num: usize, bits: u32) -> Vec<usize>
@@ -397,22 +417,24 @@ where
                 for group in &committed {
                     for &pos in &positions {
                         let values = leaf_values(&group.ldes, pos, 1);
-                        values.iter().try_for_each(|v| transcript.write(v)).map_err(io_err)?;
+                        (values.iter())
+                            .try_for_each(|v| transcript.write_unabsorbed(v))
+                            .map_err(io_err)?;
                     }
                     for d in group.tree.multi_path(&positions) {
-                        write_digest(transcript, d).map_err(io_err)?;
+                        write_sibling(transcript, d).map_err(io_err)?;
                     }
                 }
             }
             for &leaf in &leaves {
                 for pos in leaf * arity..(leaf + 1) * arity {
                     if i > 0 || positions.binary_search(&pos).is_err() {
-                        transcript.write(&oracle.0[pos]).map_err(io_err)?;
+                        transcript.write_unabsorbed(&oracle.0[pos]).map_err(io_err)?;
                     }
                 }
             }
             for d in oracle.1.multi_path(&leaves) {
-                write_digest(transcript, d).map_err(io_err)?;
+                write_sibling(transcript, d).map_err(io_err)?;
             }
 
             let Some((r_out, next)) = next else { break };
@@ -491,12 +513,12 @@ where
                 for commitment in &deep.groups {
                     let width = commitment.labels.len();
                     let rows = (positions.iter())
-                        .map(|_| (0..width).map(|_| transcript.read::<F>()).collect())
+                        .map(|_| (0..width).map(|_| transcript.read_unabsorbed::<F>()).collect())
                         .collect::<io::Result<Vec<Vec<F>>>>()
                         .map_err(io_err)?;
                     let hashed =
                         positions.iter().zip(&rows).map(|(p, r)| (*p, hash_values::<F, F, H>(r)));
-                    let read = || read_digest(transcript).ok();
+                    let read = || read_sibling(transcript).ok();
                     if !verify_multi_path::<F, H>(&commitment.root, log_n, hashed.collect(), read) {
                         return Err(Error::OpeningError);
                     }
@@ -515,7 +537,7 @@ where
                 let leaf_values = (leaf * arity..(leaf + 1) * arity)
                     .map(|pos| match positions.binary_search(&pos) {
                         Ok(j) if i == 0 => Ok(known[j]),
-                        _ => transcript.read::<F::Ext>(),
+                        _ => transcript.read_unabsorbed::<F::Ext>(),
                     })
                     .collect::<io::Result<Vec<_>>>()
                     .map_err(io_err)?;
@@ -523,7 +545,7 @@ where
             }
             let hashed =
                 leaves.iter().zip(&values).map(|(l, v)| (*l, hash_values::<F, F::Ext, H>(v)));
-            let read = || read_digest(transcript).ok();
+            let read = || read_sibling(transcript).ok();
             if !verify_multi_path::<F, H>(&root, log_n - LOG_FOLDING, hashed.collect(), read) {
                 return Err(Error::OpeningError);
             }
