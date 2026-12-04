@@ -8,5 +8,7 @@
 
 extern crate core;
 
+#[cfg(feature = "hash-based-pcs")]
+pub mod goldilocks_ivc;
 pub mod ivc;
 pub mod multi_circuit_aggregator;

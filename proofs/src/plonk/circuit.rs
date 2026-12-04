@@ -11,6 +11,7 @@ use std::{
 };
 
 use ff::Field;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 
 use super::{Error, logup, permutation, trash};
 use crate::{
@@ -1650,6 +1651,17 @@ impl<F: Field> Default for ConstraintSystem<F> {
             constants: vec![],
             minimum_degree: None,
             ext_degree: 1,
+        }
+    }
+}
+
+impl<F: WithExtension> ConstraintSystem<F> {
+    /// An empty constraint system, for proofs whose challenges are in
+    /// `F::Ext`.
+    pub fn with_extension() -> Self {
+        ConstraintSystem {
+            ext_degree: F::Ext::DEGREE,
+            ..Default::default()
         }
     }
 }

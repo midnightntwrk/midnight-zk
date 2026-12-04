@@ -18,9 +18,10 @@
 use std::{collections::BTreeMap, fmt::Debug, iter, marker::PhantomData};
 
 use ff::Field;
+use midnight_curves::ff_ext::ExtensionField;
 use midnight_proofs::{
     circuit::{Chip, Layouter, Value},
-    plonk::{ConstraintSystem, Error},
+    plonk::{ConstraintSystem, Error, QUOTIENT_LIMB_BLINDERS},
     poly::{EvaluationDomain, PolynomialLabel, Rotation},
     transcript::Hashable,
 };
@@ -225,6 +226,11 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         if cs.num_selectors() > 0 {
             return Err(Error::Synthesis(
                 "the constraint system has selectors, it must be finalized".into(),
+            ));
+        }
+        if cs.quotient_limb_blinders() != QUOTIENT_LIMB_BLINDERS * F::Ext::DEGREE {
+            return Err(Error::Synthesis(
+                "the constraint system is not that of proofs over F::Ext".into(),
             ));
         }
 

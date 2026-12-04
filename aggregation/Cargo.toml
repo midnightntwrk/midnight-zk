@@ -32,5 +32,12 @@ rand = { workspace = true }
 blake2b_simd = { workspace = true }
 sha2 = { workspace = true }
 
+[features]
+hash-based-pcs = ["midnight-circuits/dev-curves", "midnight-circuits/hash-based-pcs"]
+
 [dev-dependencies]
 rand_chacha = { workspace = true }
+
+[[example]]
+name = "goldilocks_ivc"
+required-features = ["hash-based-pcs"]
