@@ -14,6 +14,8 @@
 //! Implementations for in-circuit hashes
 
 pub mod poseidon;
+#[cfg(feature = "dev-curves")]
+pub mod poseidon_goldilocks;
 pub mod ripemd160;
 pub mod sha256;
 pub mod sha512;
