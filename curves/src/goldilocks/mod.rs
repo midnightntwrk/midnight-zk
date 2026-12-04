@@ -358,6 +358,12 @@ impl ConditionallySelectable for GoldilocksExt2 {
     }
 }
 
+impl From<u64> for GoldilocksExt2 {
+    fn from(x: u64) -> Self {
+        Goldilocks::from(x).into()
+    }
+}
+
 impl From<Goldilocks> for GoldilocksExt2 {
     fn from(c0: Goldilocks) -> Self {
         Self {

@@ -42,7 +42,7 @@ impl<F: Field> ExtensionField<F> for F {
 /// A prime field together with the extension its proofs draw challenges from.
 pub trait WithExtension: PrimeField {
     /// The field of the challenges.
-    type Ext: ExtensionField<Self>;
+    type Ext: ExtensionField<Self> + From<u64>;
 }
 
 impl WithExtension for crate::Fq {
