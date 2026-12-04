@@ -15,7 +15,7 @@
 //! **This scheme does not hide the committed polynomials**: each query reveals
 //! their evaluations at two points of the coset.
 
-mod merkle;
+pub(crate) mod merkle;
 
 use std::{
     collections::BTreeMap,
@@ -61,7 +61,7 @@ impl<const LOG_BLOWUP: u32> FriPCS<LOG_BLOWUP> {
 /// The parameters of the [FRI scheme](self): the `k` they were generated for.
 #[derive(Clone, Debug)]
 pub struct FriParams {
-    k: u32,
+    pub(crate) k: u32,
 }
 
 /// The verification guard of the [FRI scheme](self). The opening proof is
@@ -79,8 +79,8 @@ impl Guard<()> for FriGuard {
 /// of the committed polynomials, and their labels.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FriCommitment {
-    root: Digest,
-    labels: Vec<PolynomialLabel>,
+    pub(crate) root: Digest,
+    pub(crate) labels: Vec<PolynomialLabel>,
 }
 
 /// A commitment is serialized as its root, or as no bytes if it holds no
@@ -126,7 +126,7 @@ impl<H: TranscriptHash<Input = Vec<u8>>> Hashable<H> for FriCommitment {
     }
 }
 
-fn write_digest<T>(transcript: &mut T, root: Digest) -> io::Result<()>
+pub(crate) fn write_digest<T>(transcript: &mut T, root: Digest) -> io::Result<()>
 where
     FriCommitment: Hashable<T::Hash>,
     T: Transcript,
@@ -137,7 +137,7 @@ where
     })
 }
 
-fn read_digest<T>(transcript: &mut T) -> io::Result<Digest>
+pub(crate) fn read_digest<T>(transcript: &mut T) -> io::Result<Digest>
 where
     FriCommitment: Hashable<T::Hash>,
     T: Transcript,
@@ -146,7 +146,7 @@ where
 }
 
 /// `i` with its `bits` lowest bits reversed, for `i < 2^bits`.
-fn bit_reverse(i: usize, bits: u32) -> usize {
+pub(crate) fn bit_reverse(i: usize, bits: u32) -> usize {
     match bits {
         0 => 0,
         _ => i.reverse_bits() >> (usize::BITS - bits),
@@ -164,7 +164,7 @@ fn bit_reverse_permute<T>(values: &mut [T]) {
 }
 
 /// A primitive `2^log_n`-th root of unity.
-fn root_of_unity<F: PrimeField>(log_n: u32) -> F {
+pub(crate) fn root_of_unity<F: PrimeField>(log_n: u32) -> F {
     assert!(
         log_n <= F::S,
         "the field has no subgroup of order 2^{log_n}"
@@ -182,7 +182,9 @@ fn prefix_sums<F: Field>(values: &mut [F]) {
 /// # Panics
 ///
 /// Panics if `poly` is in extended Lagrange form.
-fn coefficients<F: PrimeField, B: PolynomialRepresentation>(poly: &Polynomial<F, B>) -> Vec<F> {
+pub(crate) fn coefficients<F: PrimeField, B: PolynomialRepresentation>(
+    poly: &Polynomial<F, B>,
+) -> Vec<F> {
     let mut values = poly.values.clone();
     let deltas = match B::BASIS {
         PolynomialBasis::Coeff => return values,
@@ -207,7 +209,7 @@ fn coefficients<F: PrimeField, B: PolynomialRepresentation>(poly: &Polynomial<F,
 
 /// The evaluations of the polynomial of coefficients `coeffs` on the coset
 /// `g·⟨ω⟩` of size `2^log_n`, in bit-reversed order.
-fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
+pub(crate) fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
     let mut values = vec![F::ZERO; 1 << log_n];
     values[..coeffs.len()].copy_from_slice(coeffs);
     let g = F::MULTIPLICATIVE_GENERATOR;
@@ -226,41 +228,62 @@ fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
     values
 }
 
-/// The bytes of leaf `j` of the tree of `columns`: the rows `2j` and `2j + 1`.
-fn leaf_bytes<F: FieldEncoding>(columns: &[Vec<F>], j: usize) -> Vec<u8> {
-    let rows = [2 * j, 2 * j + 1];
-    rows.iter()
-        .flat_map(|&row| columns.iter().flat_map(move |c| c[row].encode()))
-        .collect()
+/// The values of leaf `j` of the tree of `columns` with `width` rows per leaf:
+/// the rows `width·j` to `width·(j + 1) - 1`, each row in column order.
+pub(crate) fn leaf_values<F: Copy>(columns: &[Vec<F>], j: usize, width: usize) -> Vec<F> {
+    let rows = width * j..width * (j + 1);
+    rows.flat_map(|row| columns.iter().map(move |c| c[row])).collect()
 }
 
-/// The values of leaf `j` of the tree of `columns`, in the order of
-/// [`leaf_bytes`].
-fn leaf_values<F: Copy>(columns: &[Vec<F>], j: usize) -> Vec<F> {
-    let rows = [2 * j, 2 * j + 1];
-    rows.iter().flat_map(|&row| columns.iter().map(move |c| c[row])).collect()
+/// The digest of a leaf holding `values`.
+pub(crate) fn hash_values<F: FieldEncoding>(values: &[F]) -> Digest {
+    hash_leaf(&values.iter().flat_map(|v| v.encode()).collect::<Vec<_>>())
 }
 
-fn merkle_tree<F: FieldEncoding>(columns: &[Vec<F>]) -> MerkleTree {
-    let num_leaves = columns[0].len() / 2;
+/// The Merkle tree of `columns`, with `width` rows per leaf.
+pub(crate) fn merkle_tree<F: FieldEncoding>(columns: &[Vec<F>], width: usize) -> MerkleTree {
+    let num_leaves = columns[0].len() / width;
     let leaves = (0..num_leaves).into_par_iter();
-    MerkleTree::new(leaves.map(|j| hash_leaf(&leaf_bytes(columns, j))).collect())
+    MerkleTree::new(leaves.map(|j| hash_values(&leaf_values(columns, j, width))).collect())
 }
 
 /// The evaluations of the committed polynomials of a group, and their tree.
-struct CommittedGroup<F> {
-    ldes: Vec<Vec<F>>,
-    tree: MerkleTree,
+pub(crate) struct CommittedGroup<F> {
+    pub(crate) ldes: Vec<Vec<F>>,
+    pub(crate) tree: MerkleTree,
 }
 
-fn commit_group<F: PrimeField + FieldEncoding>(coeffs: &[&[F]], log_n: u32) -> CommittedGroup<F> {
+pub(crate) fn commit_group<F: PrimeField + FieldEncoding>(
+    coeffs: &[&[F]],
+    log_n: u32,
+    width: usize,
+) -> CommittedGroup<F> {
     let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n)).collect();
-    let tree = merkle_tree(&ldes);
+    let tree = merkle_tree(&ldes, width);
     CommittedGroup { ldes, tree }
 }
 
+/// The evaluations, as in [`lde`], of the polynomial over `E` of coefficients
+/// `coeffs`, computed through those of its coordinates.
+pub(crate) fn lde_ext<F: PrimeField, E: ExtensionField<F>>(coeffs: &[E], log_n: u32) -> Vec<E> {
+    let coords: Vec<_> = (0..E::DEGREE)
+        .into_par_iter()
+        .map(|i| {
+            lde(
+                &coeffs.iter().map(|c| c.coord(i)).collect::<Vec<_>>(),
+                log_n,
+            )
+        })
+        .collect();
+    let basis = basis::<F, E>();
+    (0..1 << log_n)
+        .into_par_iter()
+        .map(|t| basis.iter().zip(&coords).map(|(e, c)| *e * c[t]).sum())
+        .collect()
+}
+
 /// The basis `e_0, ..., e_{D-1}` of `E` over `F`.
-fn basis<F: Field, E: ExtensionField<F>>() -> Vec<E> {
+pub(crate) fn basis<F: Field, E: ExtensionField<F>>() -> Vec<E> {
     let unit = |i| {
         E::from_coords(
             &(0..E::DEGREE)
@@ -297,7 +320,7 @@ fn fold<F: PrimeField, E: ExtensionField<F>>(
 }
 
 /// Samples an index below `2^bits`.
-fn sample_index<F, T>(transcript: &mut T, bits: u32) -> usize
+pub(crate) fn sample_index<F, T>(transcript: &mut T, bits: u32) -> usize
 where
     F: PrimeField + TranscriptField<T::Hash>,
     T: Transcript,
@@ -306,6 +329,209 @@ where
     let repr = challenge.to_repr();
     let bytes: [u8; 8] = repr.as_ref()[..8].try_into().unwrap();
     (u64::from_le_bytes(bytes) as usize) & ((1 << bits) - 1)
+}
+
+/// Commits to `polynomials` through their evaluations on a domain
+/// `2^log_blowup` times larger than their degree bound, with `width` rows per
+/// leaf.
+pub(crate) fn commit<F, B>(
+    params: &FriParams,
+    polynomials: &[&Polynomial<F, B>],
+    labels: &[PolynomialLabel],
+    log_blowup: u32,
+    width: usize,
+) -> FriCommitment
+where
+    F: PrimeField + FieldEncoding,
+    B: PolynomialRepresentation,
+{
+    assert_eq!(
+        polynomials.len(),
+        labels.len(),
+        "polynomials and labels must have the same length"
+    );
+    PolynomialLabel::assert_distinct(labels);
+    if polynomials.is_empty() {
+        return FriCommitment::default();
+    }
+    let k = polynomials[0].len().trailing_zeros();
+    assert!(
+        k <= params.k,
+        "the parameters do not support polynomials of 2^{k} coefficients"
+    );
+    let coeffs: Vec<_> = polynomials.par_iter().map(|p| coefficients(p)).collect();
+    let coeffs: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
+    let group = commit_group(&coeffs, k + log_blowup, width);
+    FriCommitment {
+        root: group.tree.root(),
+        labels: labels.to_vec(),
+    }
+}
+
+pub(crate) fn read_commitment<T>(
+    transcript: &mut T,
+    labels: &[PolynomialLabel],
+) -> io::Result<FriCommitment>
+where
+    FriCommitment: Hashable<T::Hash>,
+    T: Transcript,
+{
+    PolynomialLabel::assert_distinct(labels);
+    if labels.is_empty() {
+        return Ok(FriCommitment::default());
+    }
+    Ok(FriCommitment {
+        root: read_digest(transcript)?,
+        labels: labels.to_vec(),
+    })
+}
+
+pub(crate) fn write_commitment<T>(transcript: &mut T, commitment: &FriCommitment) -> io::Result<()>
+where
+    FriCommitment: Hashable<T::Hash>,
+    T: Transcript,
+{
+    match commitment.labels.is_empty() {
+        true => Ok(()),
+        false => transcript.write(commitment),
+    }
+}
+
+pub(crate) fn deserialize_commitment<R: Read>(
+    reader: &mut R,
+    format: SerdeFormat,
+    labels: &[PolynomialLabel],
+) -> io::Result<FriCommitment> {
+    PolynomialLabel::assert_distinct(labels);
+    if labels.is_empty() {
+        return Ok(FriCommitment::default());
+    }
+    let root = <FriCommitment as ProcessedSerdeObject>::read(reader, format)?.root;
+    Ok(FriCommitment {
+        root,
+        labels: labels.to_vec(),
+    })
+}
+
+/// The coefficients of the polynomials of the groups of `queries`, in the
+/// order of their labels, which the verifier can reproduce from the
+/// commitments, and the log of their common length.
+pub(crate) fn prover_groups<'com, F: WithExtension>(
+    queries: &[ProverQuery<'com, F>],
+) -> Result<(Vec<Vec<&'com [F]>>, u32), Error> {
+    let mut groups = BTreeMap::new();
+    for q in queries {
+        if !q.group_labels.contains(&q.label) {
+            return Err(Error::OpeningError);
+        }
+        groups.entry(q.group_labels.to_vec()).or_insert(q.group_polys);
+    }
+    let n = queries[0].poly().len();
+    if groups.values().any(|polys| polys.iter().any(|p| p.len() != n)) {
+        return Err(Error::OpeningError);
+    }
+    let coeffs = groups.into_values().map(|polys| polys.iter().map(|p| &p[..]).collect());
+    Ok((coeffs.collect(), n.trailing_zeros()))
+}
+
+/// The coefficients of `Σ_j α^j (f_j(X) - f_j(z_j)) / (X - z_j)` over the
+/// queries `f_j` at `z_j`, all of length `n`.
+pub(crate) fn deep_quotient<F: WithExtension>(
+    queries: &[ProverQuery<F>],
+    alpha: F::Ext,
+    n: usize,
+) -> Vec<F::Ext> {
+    let mut by_point: Vec<(F::Ext, Vec<F::Ext>)> = vec![];
+    for (q, alpha_j) in queries.iter().zip(powers(alpha)) {
+        let i = match by_point.iter().position(|(z, _)| *z == q.point) {
+            Some(i) => i,
+            None => {
+                by_point.push((q.point, vec![F::Ext::ZERO; n]));
+                by_point.len() - 1
+            }
+        };
+        let acc = &mut by_point[i].1;
+        acc.par_iter_mut()
+            .zip(q.poly().par_iter())
+            .for_each(|(a, c)| *a += alpha_j * *c);
+    }
+    let mut quotient = vec![F::Ext::ZERO; n];
+    for (z, numerator) in &by_point {
+        let q = kate_division(numerator, *z);
+        quotient.par_iter_mut().zip(q.par_iter()).for_each(|(a, b)| *a += *b);
+    }
+    quotient
+}
+
+/// The verifier's view of the quotient of [`deep_quotient`].
+pub(crate) struct DeepQuotient<'com, F: WithExtension> {
+    /// The queried commitments, in the order of the prover.
+    pub(crate) groups: Vec<&'com FriCommitment>,
+    /// The `(group, column)` of every query.
+    positions: Vec<(usize, usize)>,
+    /// The distinct points, and the point of every query.
+    points: Vec<F::Ext>,
+    query_points: Vec<usize>,
+    /// The evaluation of every query, and its power of `α`.
+    evals: Vec<F::Ext>,
+    alphas: Vec<F::Ext>,
+}
+
+impl<'com, F: WithExtension> DeepQuotient<'com, F> {
+    pub(crate) fn new<PCS>(
+        queries: &[VerifierQuery<'com, F, PCS>],
+        alpha: F::Ext,
+    ) -> Result<Self, Error>
+    where
+        PCS: PolynomialCommitmentScheme<F, Commitment = FriCommitment>,
+    {
+        let mut groups = BTreeMap::new();
+        for q in queries {
+            groups.entry(q.commitment.labels.clone()).or_insert(q.commitment);
+        }
+        let positions = (queries.iter())
+            .map(|q| {
+                let group = groups.keys().position(|labels| *labels == q.commitment.labels);
+                let column = q.commitment.labels.iter().position(|l| *l == q.label);
+                Some((group?, column?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Error::OpeningError)?;
+        let mut points: Vec<F::Ext> = vec![];
+        let query_points = (queries.iter())
+            .map(|q| match points.iter().position(|z| *z == q.point) {
+                Some(i) => i,
+                None => {
+                    points.push(q.point);
+                    points.len() - 1
+                }
+            })
+            .collect();
+        Ok(DeepQuotient {
+            groups: groups.into_values().collect(),
+            positions,
+            points,
+            query_points,
+            evals: queries.iter().map(|q| q.eval).collect(),
+            alphas: powers(alpha).take(queries.len()).collect(),
+        })
+    }
+
+    /// The quotient at `x`, where `value(group, column)` is the committed
+    /// polynomial `column` of `group` at `x`, or `None` if `x` is a queried
+    /// point.
+    pub(crate) fn eval(&self, x: F, value: impl Fn(usize, usize) -> F) -> Option<F::Ext> {
+        let mut numerators = vec![F::Ext::ZERO; self.points.len()];
+        for (j, (group, column)) in self.positions.iter().enumerate() {
+            let f = F::Ext::from(value(*group, *column));
+            numerators[self.query_points[j]] += self.alphas[j] * (f - self.evals[j]);
+        }
+        let mut sum = F::Ext::ZERO;
+        for (num, z) in numerators.iter().zip(&self.points) {
+            sum += *num * Option::<F::Ext>::from((F::Ext::from(x) - z).invert())?;
+        }
+        Some(sum)
+    }
 }
 
 impl<F, const LOG_BLOWUP: u32> PolynomialCommitmentScheme<F> for FriPCS<LOG_BLOWUP>
@@ -334,27 +560,7 @@ where
         polynomials: &[&Polynomial<F, B>],
         labels: &[PolynomialLabel],
     ) -> FriCommitment {
-        assert_eq!(
-            polynomials.len(),
-            labels.len(),
-            "polynomials and labels must have the same length"
-        );
-        PolynomialLabel::assert_distinct(labels);
-        if polynomials.is_empty() {
-            return FriCommitment::default();
-        }
-        let k = polynomials[0].len().trailing_zeros();
-        assert!(
-            k <= params.k,
-            "the parameters do not support polynomials of 2^{k} coefficients"
-        );
-        let coeffs: Vec<_> = polynomials.par_iter().map(|p| coefficients(p)).collect();
-        let coeffs: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
-        let group = commit_group(&coeffs, k + LOG_BLOWUP);
-        FriCommitment {
-            root: group.tree.root(),
-            labels: labels.to_vec(),
-        }
+        commit(params, polynomials, labels, LOG_BLOWUP, 2)
     }
 
     fn read_commitment<T>(
@@ -365,14 +571,7 @@ where
         FriCommitment: Hashable<T::Hash>,
         T: Transcript,
     {
-        PolynomialLabel::assert_distinct(labels);
-        if labels.is_empty() {
-            return Ok(FriCommitment::default());
-        }
-        Ok(FriCommitment {
-            root: read_digest(transcript)?,
-            labels: labels.to_vec(),
-        })
+        read_commitment(transcript, labels)
     }
 
     fn write_commitment<T>(transcript: &mut T, commitment: &FriCommitment) -> io::Result<()>
@@ -380,10 +579,7 @@ where
         FriCommitment: Hashable<T::Hash>,
         T: Transcript,
     {
-        match commitment.labels.is_empty() {
-            true => Ok(()),
-            false => transcript.write(commitment),
-        }
+        write_commitment(transcript, commitment)
     }
 
     fn deserialize_commitment<R: Read>(
@@ -391,15 +587,7 @@ where
         format: SerdeFormat,
         labels: &[PolynomialLabel],
     ) -> io::Result<FriCommitment> {
-        PolynomialLabel::assert_distinct(labels);
-        if labels.is_empty() {
-            return Ok(FriCommitment::default());
-        }
-        let root = <FriCommitment as ProcessedSerdeObject>::read(reader, format)?.root;
-        Ok(FriCommitment {
-            root,
-            labels: labels.to_vec(),
-        })
+        deserialize_commitment(reader, format, labels)
     }
 
     fn multi_open<T>(
@@ -417,66 +605,12 @@ where
         if queries.is_empty() {
             return Ok(());
         }
-
-        // The queried groups, in the order of their labels, which the verifier
-        // can reproduce from the commitments.
-        let mut groups = BTreeMap::new();
-        for q in queries {
-            if !q.group_labels.contains(&q.label) {
-                return Err(Error::OpeningError);
-            }
-            groups.entry(q.group_labels.to_vec()).or_insert(q.group_polys);
-        }
-        let n = queries[0].poly().len();
-        if groups.values().any(|polys| polys.iter().any(|p| p.len() != n)) {
-            return Err(Error::OpeningError);
-        }
-        let k = n.trailing_zeros();
+        let (groups, k) = prover_groups(queries)?;
         let log_n = k + LOG_BLOWUP;
-        let committed: Vec<_> = (groups.values())
-            .map(|polys| {
-                let coeffs: Vec<_> = polys.iter().map(|p| &p[..]).collect();
-                commit_group(&coeffs, log_n)
-            })
-            .collect();
+        let committed: Vec<_> = groups.iter().map(|g| commit_group(g, log_n, 2)).collect();
 
-        // The batched quotient, in coefficient form.
         let alpha: F::Ext = transcript.squeeze_challenge();
-        let mut by_point: Vec<(F::Ext, Vec<F::Ext>)> = vec![];
-        for (q, alpha_j) in queries.iter().zip(powers(alpha)) {
-            let i = match by_point.iter().position(|(z, _)| *z == q.point) {
-                Some(i) => i,
-                None => {
-                    by_point.push((q.point, vec![F::Ext::ZERO; n]));
-                    by_point.len() - 1
-                }
-            };
-            let acc = &mut by_point[i].1;
-            acc.par_iter_mut()
-                .zip(q.poly().par_iter())
-                .for_each(|(a, c)| *a += alpha_j * *c);
-        }
-        let mut quotient = vec![F::Ext::ZERO; n];
-        for (z, numerator) in &by_point {
-            let q = kate_division(numerator, *z);
-            quotient.par_iter_mut().zip(q.par_iter()).for_each(|(a, b)| *a += *b);
-        }
-
-        // Its evaluations, through those of its coordinates.
-        let coords: Vec<_> = (0..F::Ext::DEGREE)
-            .into_par_iter()
-            .map(|i| {
-                lde(
-                    &quotient.iter().map(|c| c.coord(i)).collect::<Vec<_>>(),
-                    log_n,
-                )
-            })
-            .collect();
-        let basis = basis::<F, F::Ext>();
-        let mut layer: Vec<F::Ext> = (0..1 << log_n)
-            .into_par_iter()
-            .map(|t| basis.iter().zip(&coords).map(|(e, c)| *e * c[t]).sum())
-            .collect();
+        let mut layer = lde_ext::<F, F::Ext>(&deep_quotient(queries, alpha, 1 << k), log_n);
 
         // Commit phase.
         let inv_omegas: Vec<F> = powers(root_of_unity::<F>(log_n).invert().unwrap())
@@ -489,7 +623,7 @@ where
             layer = fold(&layer, beta, shift_inv, &inv_omegas, r);
             shift_inv = shift_inv.square();
             if r + 1 < k {
-                let tree = merkle_tree(std::slice::from_ref(&layer));
+                let tree = merkle_tree(std::slice::from_ref(&layer), 2);
                 write_digest(transcript, tree.root()).map_err(io_err)?;
                 layers.push((layer.clone(), tree));
             }
@@ -503,7 +637,7 @@ where
             .collect();
         for i in indices {
             for group in &committed {
-                for v in leaf_values(&group.ldes, i) {
+                for v in leaf_values(&group.ldes, i, 2) {
                     transcript.write(&v).map_err(io_err)?;
                 }
                 for d in group.tree.path(i) {
@@ -512,7 +646,7 @@ where
             }
             for (r, (layer, tree)) in layers.iter().enumerate() {
                 let i = i >> (r + 1);
-                for v in leaf_values(std::slice::from_ref(layer), i) {
+                for v in leaf_values(std::slice::from_ref(layer), i, 2) {
                     transcript.write(&v).map_err(io_err)?;
                 }
                 for d in tree.path(i) {
@@ -555,35 +689,8 @@ where
             return Err(Error::OpeningError);
         }
 
-        // The queried groups, in the order of the prover, and the position of
-        // every query in them: `(group, column)`.
-        let mut groups = BTreeMap::new();
-        for q in queries {
-            groups.entry(q.commitment.labels.clone()).or_insert(q.commitment);
-        }
-        let positions = (queries.iter())
-            .map(|q| {
-                let group = groups.keys().position(|labels| *labels == q.commitment.labels);
-                let column = q.commitment.labels.iter().position(|l| *l == q.label);
-                Some((group?, column?))
-            })
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Error::OpeningError)?;
-
-        // The distinct points, and the point of every query.
-        let mut points: Vec<F::Ext> = vec![];
-        let query_points: Vec<_> = (queries.iter())
-            .map(|q| match points.iter().position(|z| *z == q.point) {
-                Some(i) => i,
-                None => {
-                    points.push(q.point);
-                    points.len() - 1
-                }
-            })
-            .collect();
-
         let alpha: F::Ext = transcript.squeeze_challenge();
-        let alphas: Vec<_> = powers(alpha).take(queries.len()).collect();
+        let quotient = DeepQuotient::new(queries, alpha)?;
         let mut betas = vec![];
         let mut roots = vec![];
         for r in 0..k {
@@ -601,8 +708,8 @@ where
         for i in indices {
             // The openings of the committed groups at the pair `i`.
             let mut opened = vec![];
-            for (labels, commitment) in &groups {
-                let values = (0..2 * labels.len())
+            for commitment in &quotient.groups {
+                let values = (0..2 * commitment.labels.len())
                     .map(|_| transcript.read::<F>())
                     .collect::<io::Result<Vec<_>>>()
                     .map_err(io_err)?;
@@ -610,8 +717,7 @@ where
                     .map(|_| read_digest(transcript))
                     .collect::<io::Result<_>>()
                     .map_err(io_err)?;
-                let leaf = hash_leaf(&values.iter().flat_map(|v| v.encode()).collect::<Vec<_>>());
-                if !verify_path(&commitment.root, i, leaf, &path) {
+                if !verify_path(&commitment.root, i, hash_values(&values), &path) {
                     return Err(Error::OpeningError);
                 }
                 opened.push(values);
@@ -620,19 +726,11 @@ where
             // The quotient at `x` and `-x`.
             let mut x =
                 F::MULTIPLICATIVE_GENERATOR * omega.pow_vartime([bit_reverse(i, log_n - 1) as u64]);
-            let quotient_at = |x: F, row: usize| -> Option<F::Ext> {
-                let mut numerators = vec![F::Ext::ZERO; points.len()];
-                for (j, (group, column)) in positions.iter().enumerate() {
-                    let width = opened[*group].len() / 2;
-                    let f = F::Ext::from(opened[*group][row * width + column]);
-                    numerators[query_points[j]] += alphas[j] * (f - queries[j].eval);
-                }
-                let denominators = points.iter().map(|z| (F::Ext::from(x) - z).invert());
-                let mut sum = F::Ext::ZERO;
-                for (num, den) in numerators.iter().zip(denominators) {
-                    sum += *num * Option::<F::Ext>::from(den)?;
-                }
-                Some(sum)
+            let quotient_at = |x: F, row: usize| {
+                quotient.eval(x, |g, c| {
+                    let width = opened[g].len() / 2;
+                    opened[g][row * width + c]
+                })
             };
             let (Some(mut a_val), Some(mut b_val)) = (quotient_at(x, 0), quotient_at(-x, 1)) else {
                 return Err(Error::OpeningError);
@@ -654,9 +752,7 @@ where
                         .map(|_| read_digest(transcript))
                         .collect::<io::Result<_>>()
                         .map_err(io_err)?;
-                    let leaf =
-                        hash_leaf(&values.iter().flat_map(|v| v.encode()).collect::<Vec<_>>());
-                    if !verify_path(&roots[r], index >> 1, leaf, &path)
+                    if !verify_path(&roots[r], index >> 1, hash_values(&values), &path)
                         || values[index & 1] != folded
                     {
                         return Err(Error::OpeningError);
