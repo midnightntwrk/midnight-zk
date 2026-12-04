@@ -91,5 +91,9 @@ dummy-pcs = []
 # provide zero knowledge.
 fri = []
 
+# Feature to expose the STIR polynomial commitment scheme, which does not yet
+# provide zero knowledge.
+stir = ["fri"]
+
 [lib]
 bench = false

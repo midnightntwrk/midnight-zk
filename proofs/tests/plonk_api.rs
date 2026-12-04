@@ -615,4 +615,19 @@ fn plonk_api() {
             create_proof::<Goldilocks, FriPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
         verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
     }
+
+    #[cfg(all(feature = "stir", feature = "dev-curves"))]
+    {
+        use midnight_curves::goldilocks::Goldilocks;
+        use midnight_proofs::poly::stir::StirPCS;
+        // Challenges in a quadratic extension double the blinding rows.
+        const K: u32 = 6;
+        bad_keys!(Goldilocks, StirPCS);
+
+        let mut params = <StirPCS as PolynomialCommitmentScheme<Goldilocks>>::gen_params(K);
+        let pk = keygen::<Goldilocks, StirPCS>(&mut params);
+        let proof =
+            create_proof::<Goldilocks, StirPCS, CircuitTranscript<State>, _>(OsRng, &params, &pk);
+        verify_proof::<_, _, CircuitTranscript<State>>(&(), pk.get_vk(), &proof[..]);
+    }
 }

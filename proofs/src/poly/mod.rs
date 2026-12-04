@@ -31,6 +31,8 @@ pub mod fflonk;
 pub mod dummy;
 #[cfg(feature = "fri")]
 pub mod fri;
+#[cfg(feature = "stir")]
+pub mod stir;
 
 pub mod commitment;
 
