@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use ff::Field;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{Error, Expression},
@@ -24,29 +25,27 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
     instructions::ArithInstructions,
     verifier::{
-        ScalarChip,
+        VerifierField,
         argument::Evaluation,
         expressions::{compress_expressions, eval_expression},
     },
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn trash_expressions<F: CircuitField>(
+pub(crate) fn trash_expressions<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
+    ext_chip: &F::ExtChip,
     argument_index: usize,
     evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
     selector: &Expression<F>,
     constraint_expressions: &[Expression<F>],
-    advice_evals: &[AssignedNative<F>],
-    fixed_evals: &[AssignedNative<F>],
-    instance_evals: &[AssignedNative<F>],
-    trash_challenge: &AssignedNative<F>,
-) -> Result<Vec<AssignedNative<F>>, Error> {
+    advice_evals: &[F::AssignedExt],
+    fixed_evals: &[F::AssignedExt],
+    instance_evals: &[F::AssignedExt],
+    trash_challenge: &F::AssignedExt,
+) -> Result<Vec<F::AssignedExt>, Error> {
     let trash_label = PolynomialLabel::Trash(argument_index);
     let trash_eval = evals_map
         .get(&trash_label)
@@ -57,7 +56,7 @@ pub(crate) fn trash_expressions<F: CircuitField>(
     let id = {
         let compressed = compress_expressions::<F>(
             layouter,
-            scalar_chip,
+            ext_chip,
             advice_evals,
             fixed_evals,
             instance_evals,
@@ -67,7 +66,7 @@ pub(crate) fn trash_expressions<F: CircuitField>(
 
         let q = eval_expression::<F>(
             layouter,
-            scalar_chip,
+            ext_chip,
             advice_evals,
             fixed_evals,
             instance_evals,
@@ -75,13 +74,13 @@ pub(crate) fn trash_expressions<F: CircuitField>(
         )?;
 
         // `compressed - (1 - q) * trash`, computed as `compressed - trash + q * trash`
-        scalar_chip.add_and_mul(
+        ext_chip.add_and_mul(
             layouter,
-            (F::ZERO, &q),
-            (-F::ONE, trash_eval),
-            (F::ONE, &compressed),
-            F::ZERO,
-            F::ONE,
+            (F::Ext::ZERO, &q),
+            (-F::Ext::ONE, trash_eval),
+            (F::Ext::ONE, &compressed),
+            F::Ext::ZERO,
+            F::Ext::ONE,
         )?
     };
 

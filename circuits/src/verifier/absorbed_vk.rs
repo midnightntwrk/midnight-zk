@@ -13,17 +13,15 @@
 
 //! An assigned verifying key that has been absorbed into a transcript.
 
-use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::Layouter, plonk::Error, poly::PolynomialLabel, transcript::Hashable,
 };
 
 use super::{
-    AssignedVk, ScalarChip,
+    AssignedVk, ScalarChip, VerifierField,
     pcs::{AssignedCommitment, InCircuitPCS},
     transcript_gadget::InCircuitTranscript,
 };
-use crate::CircuitField;
 
 /// An assigned verifying key whose `transcript_repr` has been absorbed into a
 /// transcript.
@@ -33,11 +31,9 @@ use crate::CircuitField;
 /// proof. The field is private to this module, so the only way to obtain one is
 /// through [`AssignedVk::absorb_into`].
 #[derive(Debug)]
-pub(crate) struct AbsorbedVk<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
-    &'a AssignedVk<F, PCS>,
-);
+pub(crate) struct AbsorbedVk<'a, F: VerifierField, PCS: InCircuitPCS<F>>(&'a AssignedVk<F, PCS>);
 
-impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> AbsorbedVk<'a, F, PCS> {
+impl<'a, F: VerifierField, PCS: InCircuitPCS<F>> AbsorbedVk<'a, F, PCS> {
     /// The commitment the absorbed key holds to its phase-0 group: every fixed
     /// column and the fixed permutation polynomials.
     pub(crate) fn phase0_commitment(&self) -> &'a AssignedCommitment<F, PCS> {
@@ -51,7 +47,7 @@ impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Absorbe
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
     /// Absorbs this verifying key into `transcript`, returning the witness that
     /// it was.
     pub(crate) fn absorb_into<T>(

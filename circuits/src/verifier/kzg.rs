@@ -48,7 +48,7 @@ use crate::{
     },
     types::{InnerValue, Instantiable},
     verifier::{
-        AssignedAccumulator, ScalarChip,
+        AssignedAccumulator, ScalarChip, VerifierField,
         msm::{AssignedMsm, AssignedPoint},
         pcs::{CommitmentBases, InCircuitPCS, VerifierQuery},
         transcript_gadget::{InCircuitHashable, InCircuitTranscript},
@@ -65,7 +65,11 @@ use crate::{
 /// scalar field, with its G1 points emulated.
 pub trait InCircuitKZGEngine:
     KZGEngine<
-        Fr: CircuitField,
+        Fr: VerifierField<
+            Ext = Self::Fr,
+            AssignedExt = AssignedNative<Self::Fr>,
+            ExtChip = ScalarChip<Self::Fr>,
+        >,
         G1: WeierstrassCurve<ScalarField = Self::Fr, CryptographicGroup = Self::G1>
                 + FieldEmulationParams<Self::Fr, <Self::G1 as CircuitCurve>::Base>,
     >
@@ -74,7 +78,11 @@ pub trait InCircuitKZGEngine:
 
 impl<E> InCircuitKZGEngine for E where
     E: KZGEngine<
-            Fr: CircuitField,
+            Fr: VerifierField<
+                Ext = E::Fr,
+                AssignedExt = AssignedNative<E::Fr>,
+                ExtChip = ScalarChip<E::Fr>,
+            >,
             G1: WeierstrassCurve<ScalarField = E::Fr, CryptographicGroup = E::G1>
                     + FieldEmulationParams<E::Fr, <E::G1 as CircuitCurve>::Base>,
         >

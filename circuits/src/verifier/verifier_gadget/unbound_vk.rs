@@ -24,21 +24,19 @@
 //! the form "I know a proof of *some* statement", which is trivially
 //! satisfiable and thus meaningless.
 
-use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::{ConstraintSystem, Error},
 };
 
 use crate::{
-    CircuitField,
     field::AssignedNative,
     instructions::{
         AssertionInstructions, AssignmentInstructions, HashInstructions, hash::HashCPU,
     },
     types::Instantiable,
     verifier::{
-        AssignedVk, InCircuitHashable, VerifierGadget, VerifyingKey,
+        AssignedVk, InCircuitHashable, VerifierField, VerifierGadget, VerifyingKey,
         pcs::{AssignedCommitment, InCircuitPCS},
     },
 };
@@ -55,16 +53,14 @@ use crate::{
 /// [`VerifierGadget::assign_vk_as_public_input`] or
 /// [`VerifierGadget::assign_fixed_vk`] instead.
 #[derive(Clone, Debug)]
-pub struct UnboundVk<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
-    AssignedVk<F, PCS>,
-);
+pub struct UnboundVk<F: VerifierField, PCS: InCircuitPCS<F>>(AssignedVk<F, PCS>);
 
 /// Computes the hash of a verifying key,
 /// `H(transcript_repr || k || omega || phase0_commitment)`.
 ///
 /// This is the off-circuit counterpart of [`VerifierGadget::bind_vk_to_hash`],
 /// where `H` must match the hash chip given to it.
-pub fn vk_hash<H: HashCPU<F, F>, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
+pub fn vk_hash<H: HashCPU<F, F>, F: VerifierField, PCS: InCircuitPCS<F>>(
     vk: &VerifyingKey<F, PCS>,
 ) -> F {
     let domain = vk.get_domain();
@@ -80,7 +76,7 @@ pub fn vk_hash<H: HashCPU<F, F>, F: CircuitField + WithExtension<Ext = F>, PCS: 
     H::hash(&inputs)
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Assigns a verifying key privately.
     ///
     /// The resulting key must be bound before it can be used, see

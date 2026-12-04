@@ -20,6 +20,6 @@ pub mod range_check;
 
 pub(crate) use assigned_native::AssignNative;
 pub use assigned_native::AssignedNative;
-pub use extension::{AssignedExt, ExtChip};
+pub use extension::{AssignedExt, ExtChip, ExtInstructions};
 pub use native::{AssignedBounded, NativeChip, NativeConfig, NativeGadget};
 pub use range_check::{RangeCheckChip, RangeCheckConfig};

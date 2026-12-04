@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 
+use ff::Field;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{Error, Expression},
@@ -25,35 +26,33 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
     instructions::{ArithInstructions, AssignmentInstructions},
     verifier::{
-        ScalarChip,
+        VerifierField,
         argument::Evaluation,
         expressions::{compress_expressions, eval_at, eval_expression},
     },
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn lookup_expressions<F: CircuitField>(
+pub(crate) fn lookup_expressions<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
+    ext_chip: &F::ExtChip,
     argument_index: usize,
     phase1_evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
     phase2_evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
     selector_expression: &Expression<F>,
     per_flat_input_expressions: &[&[Vec<Expression<F>>]],
     table_expressions: &[Expression<F>],
-    advice_evals: &[AssignedNative<F>],
-    fixed_evals: &[AssignedNative<F>],
-    instance_evals: &[AssignedNative<F>],
-    l_0: &AssignedNative<F>,
-    l_last: &AssignedNative<F>,
-    l_blind: &AssignedNative<F>,
-    theta: &AssignedNative<F>,
-    beta: &AssignedNative<F>,
-) -> Result<Vec<AssignedNative<F>>, Error> {
+    advice_evals: &[F::AssignedExt],
+    fixed_evals: &[F::AssignedExt],
+    instance_evals: &[F::AssignedExt],
+    l_0: &F::AssignedExt,
+    l_last: &F::AssignedExt,
+    l_blind: &F::AssignedExt,
+    theta: &F::AssignedExt,
+    beta: &F::AssignedExt,
+) -> Result<Vec<F::AssignedExt>, Error> {
     let multiplicities_eval = eval_at::<F>(
         phase1_evals_map,
         &PolynomialLabel::LogupMultiplicities(argument_index),
@@ -65,16 +64,19 @@ pub(crate) fn lookup_expressions<F: CircuitField>(
     let accumulator_next_eval = eval_at::<F>(phase2_evals_map, &aggregator_label, 1)?;
 
     let active_rows = {
-        scalar_chip.linear_combination(
+        ext_chip.linear_combination(
             layouter,
-            &[(-F::ONE, l_last.clone()), (-F::ONE, l_blind.clone())],
-            F::ONE,
+            &[
+                (-F::Ext::ONE, l_last.clone()),
+                (-F::Ext::ONE, l_blind.clone()),
+            ],
+            F::Ext::ONE,
         )?
     };
 
     let selector = eval_expression::<F>(
         layouter,
-        scalar_chip,
+        ext_chip,
         advice_evals,
         fixed_evals,
         instance_evals,
@@ -83,21 +85,21 @@ pub(crate) fn lookup_expressions<F: CircuitField>(
 
     let compressed_table = compress_expressions::<F>(
         layouter,
-        scalar_chip,
+        ext_chip,
         advice_evals,
         fixed_evals,
         instance_evals,
         theta,
         table_expressions,
     )?;
-    let compressed_table_with_beta = scalar_chip.add(layouter, &compressed_table, beta)?;
+    let compressed_table_with_beta = ext_chip.add(layouter, &compressed_table, beta)?;
 
     // (l_0(x) + l_last(x)) * Z(x) = 0
-    let l_0_plus_l_last = scalar_chip.add(layouter, l_0, l_last)?;
-    let boundary = scalar_chip.mul(layouter, &l_0_plus_l_last, accumulator_eval, None)?;
+    let l_0_plus_l_last = ext_chip.add(layouter, l_0, l_last)?;
+    let boundary = ext_chip.mul(layouter, &l_0_plus_l_last, accumulator_eval, None)?;
 
     let mut result = vec![boundary];
-    let mut sum_helpers: Option<AssignedNative<F>> = None;
+    let mut sum_helpers: Option<F::AssignedExt> = None;
 
     for (j, input_expressions) in per_flat_input_expressions.iter().enumerate() {
         let h_eval = eval_at::<F>(
@@ -111,23 +113,23 @@ pub(crate) fn lookup_expressions<F: CircuitField>(
             .map(|input| {
                 let compressed = compress_expressions::<F>(
                     layouter,
-                    scalar_chip,
+                    ext_chip,
                     advice_evals,
                     fixed_evals,
                     instance_evals,
                     theta,
                     input,
                 )?;
-                scalar_chip.add(layouter, &compressed, beta)
+                ext_chip.add(layouter, &compressed, beta)
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let partial_products: Vec<AssignedNative<F>> = (0..compressed_inputs_with_beta.len())
+        let partial_products: Vec<F::AssignedExt> = (0..compressed_inputs_with_beta.len())
             .map(|i| {
-                let mut acc = scalar_chip.assign_fixed(layouter, F::ONE)?;
+                let mut acc = ext_chip.assign_fixed(layouter, F::Ext::ONE)?;
                 for (j, input) in compressed_inputs_with_beta.iter().enumerate() {
                     if j != i {
-                        acc = scalar_chip.mul(layouter, &acc, input, None)?;
+                        acc = ext_chip.mul(layouter, &acc, input, None)?;
                     }
                 }
                 Ok::<_, Error>(acc)
@@ -137,36 +139,36 @@ pub(crate) fn lookup_expressions<F: CircuitField>(
         // Helper constraint: h(x) · ∏ⱼ(fⱼ(x) + β) = Σⱼ ∏_{k≠j}(fₖ(x) + β)
         // This is enforced at every row so that the constraint degree stays low —
         // multiplying by the selector would raise it.
-        let product: AssignedNative<F> = {
+        let product: F::AssignedExt = {
             let mut iter = compressed_inputs_with_beta.into_iter();
             let first = iter.next().expect("compressed_inputs_with_beta should not be empty");
             iter.try_fold(first, |acc, input| {
-                scalar_chip.mul(layouter, &acc, &input, None)
+                ext_chip.mul(layouter, &acc, &input, None)
             })?
         };
-        let sum_pp: AssignedNative<F> = {
+        let sum_pp: F::AssignedExt = {
             let mut iter = partial_products.into_iter();
             let first = iter.next().expect("partial_products should not be empty");
-            iter.try_fold(first, |acc, input| scalar_chip.add(layouter, &acc, &input))?
+            iter.try_fold(first, |acc, input| ext_chip.add(layouter, &acc, &input))?
         };
 
         // h(x) · ∏ⱼ(fⱼ(x) + β) - Σⱼ ∏_{k≠j}(fₖ(x) + β) = 0
         let helper_constraint = {
-            scalar_chip.add_and_mul(
+            ext_chip.add_and_mul(
                 layouter,
-                (F::ZERO, h_eval),
-                (F::ZERO, &product),
-                (-F::ONE, &sum_pp),
-                F::ZERO,
-                F::ONE,
+                (F::Ext::ZERO, h_eval),
+                (F::Ext::ZERO, &product),
+                (-F::Ext::ONE, &sum_pp),
+                F::Ext::ZERO,
+                F::Ext::ONE,
             )?
         };
         result.push(helper_constraint);
 
-        let selector_h = scalar_chip.mul(layouter, &selector, h_eval, None)?;
+        let selector_h = ext_chip.mul(layouter, &selector, h_eval, None)?;
         sum_helpers = Some(match sum_helpers {
             None => selector_h,
-            Some(acc) => scalar_chip.add(layouter, &acc, &selector_h)?,
+            Some(acc) => ext_chip.add(layouter, &acc, &selector_h)?,
         });
     }
 
@@ -178,11 +180,11 @@ pub(crate) fn lookup_expressions<F: CircuitField>(
     // so the table-side balance is maintained (see module-level docs in
     // logup.rs).
     let acc_constraint = {
-        let z_next_minus_z = scalar_chip.sub(layouter, accumulator_next_eval, accumulator_eval)?;
-        let aux = scalar_chip.sub(layouter, &z_next_minus_z, &sum_helpers)?;
-        let acc_step = scalar_chip.mul(layouter, &aux, &compressed_table_with_beta, None)?;
-        let balance = scalar_chip.add(layouter, &acc_step, multiplicities_eval)?;
-        scalar_chip.mul(layouter, &balance, &active_rows, None)?
+        let z_next_minus_z = ext_chip.sub(layouter, accumulator_next_eval, accumulator_eval)?;
+        let aux = ext_chip.sub(layouter, &z_next_minus_z, &sum_helpers)?;
+        let acc_step = ext_chip.mul(layouter, &aux, &compressed_table_with_beta, None)?;
+        let balance = ext_chip.add(layouter, &acc_step, multiplicities_eval)?;
+        ext_chip.mul(layouter, &balance, &active_rows, None)?
     };
     result.push(acc_constraint);
 

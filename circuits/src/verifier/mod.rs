@@ -51,7 +51,7 @@ pub use kzg::{AssignedKZGCommitment, AssignedKZGMultiCommitment, InCircuitKZGEng
 pub use msm::{AssignedMsm, AssignedPoint, Msm, Point};
 pub use pcs::{AssignedCommitment, CommitmentBases, InCircuitPCS};
 pub use transcript_gadget::{InCircuitHashable, InCircuitTranscript, PoseidonTranscriptGadget};
-pub use types::{AssignedG1, CurveChip, ScalarChip};
+pub use types::{AssignedG1, CurveChip, ScalarChip, VerifierField};
 pub use verifier_gadget::{UnboundVk, VerifierGadget, vk_hash};
 
 /// Type for in-circuit Evaluation Domain.
@@ -95,7 +95,7 @@ struct AssignedEvaluationDomain<F: CircuitField> {
 /// [VerifierGadget::bind_vk_to_hash] this is enforced by the hash constraint;
 /// for the other entry points it is the caller's responsibility.
 #[derive(Clone, Debug)]
-pub struct AssignedVk<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
+pub struct AssignedVk<F: VerifierField, PCS: InCircuitPCS<F>> {
     domain: AssignedEvaluationDomain<F>,
     phase0_commitment: AssignedCommitment<F, PCS>,
     cs: ConstraintSystem<F>,
@@ -103,9 +103,7 @@ pub struct AssignedVk<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPC
     transcript_repr: AssignedNative<F>,
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> InnerValue
-    for AssignedVk<F, PCS>
-{
+impl<F: VerifierField, PCS: InCircuitPCS<F>> InnerValue for AssignedVk<F, PCS> {
     type Element = VerifyingKey<F, PCS>;
 
     fn value(&self) -> Value<VerifyingKey<F, PCS>> {
@@ -116,9 +114,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> InnerValue
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Instantiable<F>
-    for AssignedVk<F, PCS>
-{
+impl<F: VerifierField, PCS: InCircuitPCS<F>> Instantiable<F> for AssignedVk<F, PCS> {
     fn as_public_input(vk: &VerifyingKey<F, PCS>) -> Vec<F> {
         let domain = vk.get_domain();
         [
@@ -137,7 +133,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Instantiabl
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> AssignedVk<F, PCS> {
     /// The assigned `transcript_repr` of this verifying key.
     pub fn transcript_repr(&self) -> &AssignedNative<F> {
         &self.transcript_repr
@@ -182,7 +178,7 @@ where
 /// The labels are sorted, matching the key order of [`fixed_bases`]. Call this
 /// before having an actual verifying key (e.g. during setup) to size an
 /// accumulator correctly.
-pub fn fixed_base_labels<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
+pub fn fixed_base_labels<F: VerifierField, PCS: InCircuitPCS<F>>(
     cs: &ConstraintSystem<F>,
 ) -> Vec<PolynomialLabel> {
     let mut labels = PCS::fixed_base_labels(&cs.fixed_polys_labels());

@@ -17,7 +17,6 @@
 
 use std::fmt::Debug;
 
-use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -26,11 +25,9 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
     types::{InnerValue, Instantiable},
     verifier::{
-        ScalarChip,
+        ScalarChip, VerifierField,
         transcript_gadget::{InCircuitHashable, InCircuitTranscript},
     },
 };
@@ -44,22 +41,22 @@ use crate::{
 /// `PCS` is the scheme checking the query, so that a PCS can query an inner
 /// one, as fflonk does with KZG.
 #[derive(Clone, Debug)]
-pub struct VerifierQuery<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
-    pub(crate) point: AssignedNative<F>,
+pub struct VerifierQuery<'a, F: VerifierField, PCS: InCircuitPCS<F>> {
+    pub(crate) point: F::AssignedExt,
     pub(crate) commitment: &'a PCS::AssignedCommitment,
     pub(crate) label: PolynomialLabel,
-    pub(crate) eval: AssignedNative<F>,
+    pub(crate) eval: F::AssignedExt,
     /// `Some((x, t))` if `point` is one of the `t`-th roots of `x`, and the
     /// commitment is queried at all of them.
-    pub(crate) root_of: Option<(AssignedNative<F>, usize)>,
+    pub(crate) root_of: Option<(F::AssignedExt, usize)>,
 }
 
-impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierQuery<'a, F, PCS> {
+impl<'a, F: VerifierField, PCS: InCircuitPCS<F>> VerifierQuery<'a, F, PCS> {
     pub fn new(
-        point: &AssignedNative<F>,
+        point: &F::AssignedExt,
         commitment: &'a PCS::AssignedCommitment,
         label: PolynomialLabel,
-        eval: &AssignedNative<F>,
+        eval: &F::AssignedExt,
     ) -> Self {
         Self {
             point: point.clone(),
@@ -74,7 +71,7 @@ impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Verifie
     ///
     /// The caller guarantees that the commitment is queried at all `t` roots of
     /// `x`, and that `point^t = x` is constrained.
-    pub(crate) fn with_root_of(mut self, x: &AssignedNative<F>, t: usize) -> Self {
+    pub(crate) fn with_root_of(mut self, x: &F::AssignedExt, t: usize) -> Self {
         self.root_of = Some((x.clone(), t));
         self
     }
@@ -108,7 +105,7 @@ pub trait CommitmentBases<C> {
 ///
 /// Analog of [`midnight_proofs::poly::commitment::PolynomialCommitmentScheme`]
 /// for the in-circuit verifier.
-pub trait InCircuitPCS<F: CircuitField + WithExtension<Ext = F>>:
+pub trait InCircuitPCS<F: VerifierField>:
     PolynomialCommitmentScheme<F> + Sized + Clone + Debug
 {
     /// The chip this scheme operates on its commitments with.
@@ -180,7 +177,7 @@ pub trait InCircuitPCS<F: CircuitField + WithExtension<Ext = F>>:
         layouter: &mut impl Layouter<F>,
         _scalar_chip: &ScalarChip<F>,
         transcript: &mut T,
-    ) -> Result<AssignedNative<F>, Error> {
+    ) -> Result<F::AssignedExt, Error> {
         transcript.squeeze_challenge(layouter)
     }
 
@@ -198,6 +195,7 @@ pub trait InCircuitPCS<F: CircuitField + WithExtension<Ext = F>>:
     ) -> Result<Self::AssignedVerificationGuard, Error>
     where
         F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         Self::Commitment: Hashable<T::Hash>,
         T: InCircuitTranscript<F>;
 }

@@ -14,6 +14,8 @@
 //! Transcript gadget module, for in-circuit Fiat-Shamir.
 //! Shall we adopt the [SAFE API](https://hackmd.io/bHgsH6mMStCVibM_wYvb2w)?
 
+use ff::Field;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -22,6 +24,7 @@ use midnight_proofs::{
 
 use crate::{
     CircuitField,
+    field::{AssignedExt, ExtChip},
     hash::poseidon::{PoseidonChip, PoseidonState, constants::PoseidonField},
     instructions::{AssignmentInstructions, SpongeInstructions},
     types::{AssignedNative, InnerValue},
@@ -123,11 +126,11 @@ pub trait InCircuitTranscript<F: CircuitField>: Clone {
         proof: Value<Vec<u8>>,
     ) -> Result<(), Error>;
 
-    /// Derives a scalar challenge from the current transcript.
-    fn squeeze_challenge(
+    /// Derives a challenge from the current transcript.
+    fn squeeze_challenge<V: InCircuitSampleable<F>>(
         &mut self,
         layouter: &mut impl Layouter<F>,
-    ) -> Result<AssignedNative<F>, Error>;
+    ) -> Result<V, Error>;
 
     /// Absorbs the given value into the transcript.
     fn common<V>(
@@ -152,6 +155,53 @@ pub trait InCircuitTranscript<F: CircuitField>: Clone {
     where
         V::Element: Hashable<Self::Hash>,
         V: InCircuitHashable<F>;
+
+    /// Reads the off-circuit value of a value written to the proof without
+    /// absorbing it, `None` if the proof is unknown or has ended.
+    fn read_unabsorbed<V: Hashable<Self::Hash>>(&mut self) -> Option<V>;
+}
+
+/// An in-circuit value that can be sampled from the output of a squeeze.
+///
+/// Analog of [`midnight_proofs::transcript::Sampleable`] for the in-circuit
+/// verifier.
+pub trait InCircuitSampleable<F: CircuitField>: Sized {
+    /// The value sampled from the squeezed elements `squeezed`.
+    fn sample(squeezed: &[AssignedNative<F>]) -> Self;
+}
+
+impl<F: CircuitField> InCircuitSampleable<F> for AssignedNative<F> {
+    fn sample(squeezed: &[AssignedNative<F>]) -> Self {
+        squeezed[0].clone()
+    }
+}
+
+impl<F: CircuitField + WithExtension> InCircuitSampleable<F> for AssignedExt<F> {
+    fn sample(squeezed: &[AssignedNative<F>]) -> Self {
+        AssignedExt(squeezed[..F::Ext::DEGREE].to_vec())
+    }
+}
+
+impl<F: CircuitField + WithExtension> InCircuitHashable<F> for AssignedExt<F> {
+    type Chip = ExtChip<F>;
+    type Shape = ();
+
+    fn assign_read(
+        layouter: &mut impl Layouter<F>,
+        ext_chip: &ExtChip<F>,
+        _shape: &(),
+        value: Option<F::Ext>,
+    ) -> Result<Self, Error> {
+        ext_chip.assign(layouter, Value::known(value.unwrap_or(F::Ext::ZERO)))
+    }
+
+    fn to_input(
+        &self,
+        _layouter: &mut impl Layouter<F>,
+        _ext_chip: &ExtChip<F>,
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        Ok(self.0.clone())
+    }
 }
 
 impl<F: PoseidonField> InCircuitTranscript<F> for PoseidonTranscriptGadget<F> {
@@ -177,12 +227,12 @@ impl<F: PoseidonField> InCircuitTranscript<F> for PoseidonTranscriptGadget<F> {
         Ok(())
     }
 
-    fn squeeze_challenge(
+    fn squeeze_challenge<V: InCircuitSampleable<F>>(
         &mut self,
         layouter: &mut impl Layouter<F>,
-    ) -> Result<AssignedNative<F>, Error> {
+    ) -> Result<V, Error> {
         let state = self.sponge_state.as_mut().expect("You must init the transcript gadget");
-        self.sponge_chip.squeeze(layouter, state)
+        Ok(V::sample(&[self.sponge_chip.squeeze(layouter, state)?]))
     }
 
     fn common<V>(
@@ -214,6 +264,11 @@ impl<F: PoseidonField> InCircuitTranscript<F> for PoseidonTranscriptGadget<F> {
         let value = V::assign_read(layouter, chip, shape, reader.read().ok())?;
         self.common(layouter, chip, &value)?;
         Ok(value)
+    }
+
+    fn read_unabsorbed<V: Hashable<Self::Hash>>(&mut self) -> Option<V> {
+        let reader = self.transcript_reader.as_mut().expect("You must init the transcript gadget");
+        reader.read_unabsorbed().ok()
     }
 }
 
@@ -353,7 +408,8 @@ mod tests {
                 transcript_gadget.common(&mut layouter, &curve_chip, &assigned_commitments[i])?;
             }
 
-            let challenge_1 = transcript_gadget.squeeze_challenge(&mut layouter)?;
+            let challenge_1: AssignedNative<F> =
+                transcript_gadget.squeeze_challenge(&mut layouter)?;
             scalar_chip.constrain_as_public_input(&mut layouter, &challenge_1)?;
 
             for i in (SIZE / 2)..SIZE {
@@ -361,7 +417,8 @@ mod tests {
                 transcript_gadget.common(&mut layouter, &curve_chip, &assigned_commitments[i])?;
             }
 
-            let challenge_2 = transcript_gadget.squeeze_challenge(&mut layouter)?;
+            let challenge_2: AssignedNative<F> =
+                transcript_gadget.squeeze_challenge(&mut layouter)?;
             scalar_chip.constrain_as_public_input(&mut layouter, &challenge_2)?;
 
             transcript_gadget.load_from_scratch(&mut layouter)?;

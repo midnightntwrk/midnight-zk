@@ -21,6 +21,7 @@
 
 use std::collections::BTreeMap;
 
+use ff::Field;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{Any, Column, ColumnType, ConstraintSystem, Error},
@@ -28,29 +29,27 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
     instructions::ArithInstructions,
-    verifier::{ScalarChip, argument::Evaluation, expressions::eval_at},
+    verifier::{VerifierField, argument::Evaluation, expressions::eval_at},
 };
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn permutation_expressions<F: CircuitField>(
+pub(crate) fn permutation_expressions<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
+    ext_chip: &F::ExtChip,
     cs: &ConstraintSystem<F>,
     phase0_evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
     phase2_evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
-    advice_evals: &[AssignedNative<F>],
-    fixed_evals: &[AssignedNative<F>],
-    instance_evals: &[AssignedNative<F>],
-    l_0: &AssignedNative<F>,
-    l_last: &AssignedNative<F>,
-    l_blind: &AssignedNative<F>,
-    beta: &AssignedNative<F>,
-    gamma: &AssignedNative<F>,
-    x: &AssignedNative<F>,
-) -> Result<Vec<AssignedNative<F>>, Error> {
+    advice_evals: &[F::AssignedExt],
+    fixed_evals: &[F::AssignedExt],
+    instance_evals: &[F::AssignedExt],
+    l_0: &F::AssignedExt,
+    l_last: &F::AssignedExt,
+    l_blind: &F::AssignedExt,
+    beta: &F::AssignedExt,
+    gamma: &F::AssignedExt,
+    x: &F::AssignedExt,
+) -> Result<Vec<F::AssignedExt>, Error> {
     let chunk_len = cs.degree() - 2;
     let num_sets = cs.permutation().num_sets(cs.degree());
 
@@ -60,21 +59,21 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
 
     // Per set: z_i(x), z_i(omega x) and, for every set but the last,
     // z_i(omega^last x). See `eval_points` in verifier/argument.rs.
-    let z = |i: usize| -> Result<&AssignedNative<F>, Error> {
+    let z = |i: usize| -> Result<&F::AssignedExt, Error> {
         eval_at::<F>(
             phase2_evals_map,
             &PolynomialLabel::PermutationAccumulator(i),
             0,
         )
     };
-    let z_next = |i: usize| -> Result<&AssignedNative<F>, Error> {
+    let z_next = |i: usize| -> Result<&F::AssignedExt, Error> {
         eval_at::<F>(
             phase2_evals_map,
             &PolynomialLabel::PermutationAccumulator(i),
             1,
         )
     };
-    let z_last = |i: usize| -> Result<&AssignedNative<F>, Error> {
+    let z_last = |i: usize| -> Result<&F::AssignedExt, Error> {
         eval_at::<F>(
             phase2_evals_map,
             &PolynomialLabel::PermutationAccumulator(i),
@@ -92,13 +91,13 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
         let z_0 = z(0)?;
 
         // l_0 * (1 - z_0) computed as l_0 - l_0 * z_0
-        scalar_chip.add_and_mul(
+        ext_chip.add_and_mul(
             layouter,
-            (F::ONE, l_0),
-            (F::ZERO, z_0),
-            (F::ZERO, l_0),
-            F::ZERO,
-            -F::ONE,
+            (F::Ext::ONE, l_0),
+            (F::Ext::ZERO, z_0),
+            (F::Ext::ZERO, l_0),
+            F::Ext::ZERO,
+            -F::Ext::ONE,
         )?
     };
 
@@ -108,15 +107,15 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
         let z_l = z(num_sets - 1)?;
 
         // z_l**2 - z_l
-        let aux = scalar_chip.add_and_mul(
+        let aux = ext_chip.add_and_mul(
             layouter,
-            (-F::ONE, z_l),
-            (F::ZERO, z_l),
-            (F::ZERO, z_l),
-            F::ZERO,
-            F::ONE,
+            (-F::Ext::ONE, z_l),
+            (F::Ext::ZERO, z_l),
+            (F::Ext::ZERO, z_l),
+            F::Ext::ZERO,
+            F::Ext::ONE,
         )?;
-        scalar_chip.mul(layouter, l_last, &aux, None)?
+        ext_chip.mul(layouter, l_last, &aux, None)?
     };
 
     // Except for the first set, enforce.
@@ -127,16 +126,16 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
             let z_i_prev = z_last(i - 1)?;
 
             // l_0 * (z_i - z_i_prev)
-            scalar_chip.add_and_double_mul(
+            ext_chip.add_and_double_mul(
                 layouter,
-                (F::ZERO, l_0),
-                (F::ZERO, z_i),
-                (F::ZERO, z_i_prev),
-                F::ZERO,
-                (F::ONE, -F::ONE),
+                (F::Ext::ZERO, l_0),
+                (F::Ext::ZERO, z_i),
+                (F::Ext::ZERO, z_i_prev),
+                F::Ext::ZERO,
+                (F::Ext::ONE, -F::Ext::ONE),
             )
         })
-        .collect::<Result<Vec<AssignedNative<F>>, Error>>()?;
+        .collect::<Result<Vec<F::AssignedExt>, Error>>()?;
 
     // And for all the sets we enforce:
     // (1 - (l_last(X) + l_blind(X))) * (
@@ -165,21 +164,26 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
                 .zip(permutation_evals.iter())
             {
                 // left *= &(eval + &(*beta * permutation_eval) + &*gamma);
-                let aux = scalar_chip.mul(layouter, beta, permutation_eval, None)?;
-                let aux = scalar_chip.linear_combination(
+                let aux = ext_chip.mul(layouter, beta, permutation_eval, None)?;
+                let aux = ext_chip.linear_combination(
                     layouter,
-                    &[(F::ONE, aux), (F::ONE, gamma.clone()), (F::ONE, eval)],
-                    F::ZERO,
+                    &[
+                        (F::Ext::ONE, aux),
+                        (F::Ext::ONE, gamma.clone()),
+                        (F::Ext::ONE, eval),
+                    ],
+                    F::Ext::ZERO,
                 )?;
 
-                left = scalar_chip.mul(layouter, &left, &aux, None)?;
+                left = ext_chip.mul(layouter, &left, &aux, None)?;
             }
 
             let mut right = z(chunk_index)?.clone();
 
             let mut current_delta = {
-                let delta_power = F::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]);
-                scalar_chip.mul(layouter, beta, x, Some(delta_power))?
+                let delta_power =
+                    F::Ext::from(F::DELTA.pow_vartime([(chunk_index * chunk_len) as u64]));
+                ext_chip.mul(layouter, beta, x, Some(delta_power))?
             };
 
             for eval in columns.iter().map(|&column| match column.column_type() {
@@ -190,30 +194,36 @@ pub(crate) fn permutation_expressions<F: CircuitField>(
                 }
             }) {
                 // right *= &(eval + &current_delta + &*gamma);
-                let aux = scalar_chip.linear_combination(
+                let aux = ext_chip.linear_combination(
                     layouter,
                     &[
-                        (F::ONE, eval),
-                        (F::ONE, current_delta.clone()),
-                        (F::ONE, gamma.clone()),
+                        (F::Ext::ONE, eval),
+                        (F::Ext::ONE, current_delta.clone()),
+                        (F::Ext::ONE, gamma.clone()),
                     ],
-                    F::ZERO,
+                    F::Ext::ZERO,
                 )?;
-                right = scalar_chip.mul(layouter, &right, &aux, None)?;
-                current_delta =
-                    scalar_chip.mul_by_constant(layouter, &current_delta.clone(), F::DELTA)?;
+                right = ext_chip.mul(layouter, &right, &aux, None)?;
+                current_delta = ext_chip.mul_by_constant(
+                    layouter,
+                    &current_delta.clone(),
+                    F::Ext::from(F::DELTA),
+                )?;
             }
 
-            // (left - &right) * (F::ONE - &(l_last + &l_blind))
-            let aux1 = scalar_chip.sub(layouter, &left, &right)?;
-            let aux2 = scalar_chip.linear_combination(
+            // (left - &right) * (F::Ext::ONE - &(l_last + &l_blind))
+            let aux1 = ext_chip.sub(layouter, &left, &right)?;
+            let aux2 = ext_chip.linear_combination(
                 layouter,
-                &[(-F::ONE, l_last.clone()), (-F::ONE, l_blind.clone())],
-                F::ONE,
+                &[
+                    (-F::Ext::ONE, l_last.clone()),
+                    (-F::Ext::ONE, l_blind.clone()),
+                ],
+                F::Ext::ONE,
             )?;
-            scalar_chip.mul(layouter, &aux1, &aux2, None)
+            ext_chip.mul(layouter, &aux1, &aux2, None)
         })
-        .collect::<Result<Vec<AssignedNative<F>>, Error>>()?;
+        .collect::<Result<Vec<F::AssignedExt>, Error>>()?;
 
     Ok([vec![id_1, id_2], ids_3, ids_4].concat())
 }

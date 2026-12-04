@@ -13,12 +13,42 @@
 
 //! Type aliases for the chips and assigned types of the in-circuit verifier.
 
-use midnight_curves::pairing::Engine;
+use std::fmt::Debug;
+
+use midnight_curves::{ff_ext::WithExtension, pairing::Engine};
 
 use crate::{
-    ecc::foreign::weierstrass_chip::ForeignWeierstrassEccChip, field::NativeGadget,
-    types::AssignedForeignPoint,
+    CircuitField,
+    ecc::foreign::weierstrass_chip::ForeignWeierstrassEccChip,
+    field::{ExtInstructions, NativeGadget, extension::AssignedExt},
+    types::{AssignedForeignPoint, AssignedNative, InnerValue},
+    verifier::transcript_gadget::{InCircuitHashable, InCircuitSampleable},
 };
+
+/// A field whose proofs the in-circuit verifier checks. The challenges of a
+/// proof, and the evaluations at them, live in [`WithExtension::Ext`].
+pub trait VerifierField: CircuitField + WithExtension {
+    /// An assigned element of the extension.
+    type AssignedExt: Clone
+        + Debug
+        + InnerValue<Element = Self::Ext>
+        + InCircuitHashable<Self, Chip = Self::ExtChip, Shape = ()>
+        + InCircuitSampleable<Self>;
+
+    /// The chip operating on [`Self::AssignedExt`].
+    type ExtChip: ExtInstructions<Self, Self::AssignedExt>;
+}
+
+impl VerifierField for midnight_curves::Fq {
+    type AssignedExt = AssignedNative<Self>;
+    type ExtChip = NativeGadget<Self>;
+}
+
+#[cfg(feature = "dev-curves")]
+impl VerifierField for midnight_curves::goldilocks::Goldilocks {
+    type AssignedExt = AssignedExt<Self>;
+    type ExtChip = crate::field::ExtChip<Self>;
+}
 
 /// The chip implementing native field arithmetic in the in-circuit verifier.
 pub type ScalarChip<F> = NativeGadget<F>;

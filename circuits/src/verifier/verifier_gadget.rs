@@ -17,7 +17,7 @@
 //! column. (This is the norm throughout our whole codebase anyway.)
 use std::{collections::BTreeMap, fmt::Debug, iter, marker::PhantomData};
 
-use midnight_curves::ff_ext::WithExtension;
+use ff::Field;
 use midnight_proofs::{
     circuit::{Chip, Layouter, Value},
     plonk::{ConstraintSystem, Error, QUOTIENT_LIMB_BLINDERS},
@@ -26,14 +26,13 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
+    field::{AssignedNative, ExtInstructions},
     instructions::{
         ArithInstructions, AssertionInstructions, ComparisonInstructions, PublicInputInstructions,
         assignments::AssignmentInstructions,
     },
     verifier::{
-        AssignedEvaluationDomain, AssignedVk, ScalarChip, VerifyingKey, argument,
+        AssignedEvaluationDomain, AssignedVk, ScalarChip, VerifierField, VerifyingKey, argument,
         expressions::{
             eval_expression, lookup::lookup_expressions, permutation::permutation_expressions,
             trash::trash_expressions,
@@ -54,15 +53,14 @@ pub use unbound_vk::{UnboundVk, vk_hash};
 /// A gadget for in-circuit verification of proofs committed with `PCS`.
 #[derive(Clone, Debug)]
 #[doc(hidden)] // A bug in rustc prevents us from documenting the verifier gadget.
-pub struct VerifierGadget<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
+pub struct VerifierGadget<F: VerifierField, PCS: InCircuitPCS<F>> {
     commitment_chip: PCS::CommitmentChip,
     scalar_chip: ScalarChip<F>,
+    ext_chip: F::ExtChip,
     _pcs: PhantomData<PCS>,
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Chip<F>
-    for VerifierGadget<F, PCS>
-{
+impl<F: VerifierField, PCS: InCircuitPCS<F>> Chip<F> for VerifierGadget<F, PCS> {
     type Config = ();
     type Loaded = ();
 
@@ -75,19 +73,20 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Chip<F>
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Creates a new verifier gadget from its underlying components.
     pub fn new(commitment_chip: &PCS::CommitmentChip, scalar_chip: &ScalarChip<F>) -> Self {
         Self {
             commitment_chip: commitment_chip.clone(),
             scalar_chip: scalar_chip.clone(),
+            ext_chip: F::ExtChip::from_native(scalar_chip),
             _pcs: PhantomData,
         }
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>
-    PublicInputInstructions<F, AssignedVk<F, PCS>> for VerifierGadget<F, PCS>
+impl<F: VerifierField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, AssignedVk<F, PCS>>
+    for VerifierGadget<F, PCS>
 {
     fn as_public_input(
         &self,
@@ -114,7 +113,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Assigns a verifying key as a public input: its `transcript_repr` and its
     /// evaluation domain (`k` and `omega`) are assigned in-circuit, the rest is
     /// taken off-circuit from `cs`. Since `cs` suffices to lay out the circuit,
@@ -219,7 +218,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
     }
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Given a transcript initialised with a plonk proof (see
     /// [InCircuitTranscript::init_with_proof]), this function parses the proof
     /// to extract the verifying trace.
@@ -243,6 +242,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
     ) -> Result<VerifierTrace<F, PCS>, Error>
     where
         F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         PCS::Commitment: Hashable<T::Hash>,
         T: InCircuitTranscript<F>,
     {
@@ -344,10 +344,11 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
     ) -> Result<PCS::AssignedVerificationGuard, Error>
     where
         F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         PCS::Commitment: Hashable<T::Hash>,
         T: InCircuitTranscript<F>,
     {
-        let cs = &assigned_vk.cs;
+        let (ext_chip, cs) = (&self.ext_chip, &assigned_vk.cs);
         let k = &assigned_vk.domain.k;
         let nb_committed_instances = assigned_committed_instances.len();
 
@@ -388,7 +389,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         // `n = 2^k` is larger than the rotation bounds computed below: rotations are
         // compile-time constants of the verified circuit's `cs`.
         let n = &assigned_vk.domain.n;
-        let xn = square_k_times(layouter, &self.scalar_chip, &x, k)?;
+        let xn = square_k_times(layouter, ext_chip, &x, k)?;
         // Shared by all calls to `evaluate_lagrange_polynomials` below.
         let n_inv = self.scalar_chip.inv(layouter, n)?;
 
@@ -415,7 +416,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
 
             let l_i_s = evaluate_lagrange_polynomials(
                 layouter,
-                &self.scalar_chip,
+                ext_chip,
                 omega,
                 omega_inv,
                 &n_inv,
@@ -428,14 +429,17 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
                 .iter()
                 .map(|(column, rotation)| {
                     if column.index() < nb_committed_instances {
-                        transcript.read(layouter, &self.scalar_chip, &())
+                        transcript.read(layouter, ext_chip, &())
                     } else {
-                        let instances = assigned_instances[column.index() - nb_committed_instances];
+                        let instances =
+                            (assigned_instances[column.index() - nb_committed_instances].iter())
+                                .map(|pi| ext_chip.embed(layouter, pi))
+                                .collect::<Result<Vec<_>, Error>>()?;
                         let offset = (max_rotation - rotation.0) as usize;
                         inner_product(
                             layouter,
-                            &self.scalar_chip,
-                            instances,
+                            ext_chip,
+                            &instances,
                             &l_i_s[offset..offset + instances.len()],
                         )
                     }
@@ -455,24 +459,19 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
                     (omega_inv, -rotation.0)
                 };
                 let rotated_omega = self.scalar_chip.pow(layouter, base, exp as u64)?;
-                self.scalar_chip.mul(layouter, &x, &rotated_omega, None)?
+                ext_chip.scale(layouter, &x, &rotated_omega)?
             };
             x_rotations.insert(rotation, point);
         }
 
         let phase0_evaluated =
-            phase0_committed.evaluate(layouter, &self.scalar_chip, cs, &x_rotations, transcript)?;
+            phase0_committed.evaluate(layouter, ext_chip, cs, &x_rotations, transcript)?;
         let phase1_evaluated =
-            phase1_committed.evaluate(layouter, &self.scalar_chip, cs, &x_rotations, transcript)?;
+            phase1_committed.evaluate(layouter, ext_chip, cs, &x_rotations, transcript)?;
         let phase2_evaluated =
-            phase2_committed.evaluate(layouter, &self.scalar_chip, cs, &x_rotations, transcript)?;
-        let mut quotient_evaluated = quotient_committed.evaluate(
-            layouter,
-            &self.scalar_chip,
-            cs,
-            &x_rotations,
-            transcript,
-        )?;
+            phase2_committed.evaluate(layouter, ext_chip, cs, &x_rotations, transcript)?;
+        let mut quotient_evaluated =
+            quotient_committed.evaluate(layouter, ext_chip, cs, &x_rotations, transcript)?;
 
         let phase0_evals = &phase0_evaluated.evals_map;
         let phase1_evals = &phase1_evaluated.evals_map;
@@ -482,7 +481,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         // the identities index them. In the phase1 group, each column's follow the
         // order of its queries.
         let mut next = vec![0; cs.num_advice_columns()];
-        let advice_evals: Vec<AssignedNative<F>> = cs
+        let advice_evals: Vec<F::AssignedExt> = cs
             .advice_queries()
             .iter()
             .map(|(column, _)| {
@@ -496,7 +495,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         // The fixed evaluations in the order of `cs.fixed_queries`, which is
         // how the identities index them.
         let mut next = vec![0; cs.num_fixed_columns()];
-        let fixed_evals: Vec<AssignedNative<F>> = cs
+        let fixed_evals: Vec<F::AssignedExt> = cs
             .fixed_queries()
             .iter()
             .map(|(column, _)| {
@@ -511,7 +510,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         let nr_blinding_factors = cs.blinding_factors();
         let l_evals = evaluate_lagrange_polynomials(
             layouter,
-            &self.scalar_chip,
+            ext_chip,
             omega,
             omega_inv,
             &n_inv,
@@ -521,11 +520,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         )?;
         assert_eq!(l_evals.len(), 2 + nr_blinding_factors);
         let l_last = l_evals[0].clone();
-        let l_blind = sum::<F>(
-            layouter,
-            &self.scalar_chip,
-            &l_evals[1..=nr_blinding_factors],
-        )?;
+        let l_blind = sum(layouter, ext_chip, &l_evals[1..=nr_blinding_factors])?;
         let l_0 = l_evals[1 + nr_blinding_factors].clone();
 
         let mut expressions = Vec::new();
@@ -534,7 +529,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
             for poly in gate.polynomials().iter() {
                 let eval = eval_expression::<F>(
                     layouter,
-                    &self.scalar_chip,
+                    ext_chip,
                     &advice_evals,
                     &fixed_evals,
                     &instance_evals,
@@ -547,7 +542,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
         // Evaluate polys from permutation argument
         permutation_expressions(
             layouter,
-            &self.scalar_chip,
+            ext_chip,
             cs,
             phase0_evals,
             phase2_evals,
@@ -574,7 +569,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
                     argument.input_expression_chunks().iter().map(|c| c.as_slice()).collect();
                 lookup_expressions(
                     layouter,
-                    &self.scalar_chip,
+                    ext_chip,
                     argument_index,
                     phase1_evals,
                     phase2_evals,
@@ -603,7 +598,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
             .map(|(index, argument)| {
                 trash_expressions(
                     layouter,
-                    &self.scalar_chip,
+                    ext_chip,
                     index,
                     phase2_evals,
                     argument.selector(),
@@ -621,20 +616,14 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
 
         // h(X) is split into limbs of n - S coefficients, S = QUOTIENT_LIMB_BLINDERS,
         // so the splitting factor is x^{n-S} = x^n / x^S.
-        let x_pow_s = self.scalar_chip.pow(layouter, &x, QUOTIENT_LIMB_BLINDERS as u64)?;
-        let splitting_factor = self.scalar_chip.div(layouter, &xn, &x_pow_s)?;
+        let x_pow_s = ext_chip.pow(layouter, &x, QUOTIENT_LIMB_BLINDERS as u64)?;
+        let splitting_factor = ext_chip.div(layouter, &xn, &x_pow_s)?;
 
         // -nu(x): the identities batched with y by Horner's rule, negated.
-        let zero: AssignedNative<F> = self.scalar_chip.assign_fixed(layouter, F::ZERO)?;
-        let neg_nu_eval = expressions.iter().try_fold(zero, |acc, id| {
-            self.scalar_chip.add_and_mul(
-                layouter,
-                (F::ZERO, &acc),
-                (F::ZERO, &y),
-                (-F::ONE, id),
-                F::ZERO,
-                F::ONE,
-            ) // acc * y - id
+        let (zero, one) = (F::Ext::ZERO, F::Ext::ONE);
+        let zero_eval: F::AssignedExt = ext_chip.assign_fixed(layouter, zero)?;
+        let neg_nu_eval = expressions.iter().try_fold(zero_eval, |acc, id| {
+            ext_chip.add_and_mul(layouter, (zero, &acc), (zero, &y), (-one, id), zero, one) // acc * y - id
         })?;
 
         // h_0(x) is derived from -nu(x) = (1 - x^n) h(x), for
@@ -645,14 +634,13 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
                 quotient_evaluated.evals_map.values().skip(1).rev().map(|e| e[0].eval());
             let last = limb_evals.next().expect("a quotient limb h_1").clone();
             let horner = limb_evals.try_fold(last, |acc, eval| {
-                mul_add(layouter, &self.scalar_chip, &acc, &splitting_factor, eval)
+                mul_add(layouter, ext_chip, &acc, &splitting_factor, eval)
             })?;
-            self.scalar_chip.mul(layouter, &horner, &splitting_factor, None)?
+            ext_chip.mul(layouter, &horner, &splitting_factor, None)?
         };
-        let one_minus_xn =
-            self.scalar_chip.linear_combination(layouter, &[(-F::ONE, xn)], F::ONE)?;
-        let h_eval = self.scalar_chip.div(layouter, &neg_nu_eval, &one_minus_xn)?;
-        let h0_eval = self.scalar_chip.sub(layouter, &h_eval, &higher_limbs)?;
+        let one_minus_xn = ext_chip.linear_combination(layouter, &[(-one, xn)], one)?;
+        let h_eval = ext_chip.div(layouter, &neg_nu_eval, &one_minus_xn)?;
+        let h0_eval = ext_chip.sub(layouter, &h_eval, &higher_limbs)?;
         quotient_evaluated.insert(PolynomialLabel::QuotientPiece(0), x.clone(), h0_eval);
 
         // Collect queries that are checked in the multi-open argument
@@ -713,6 +701,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> VerifierGad
     ) -> Result<PCS::AssignedVerificationGuard, Error>
     where
         F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         PCS::Commitment: Hashable<T::Hash>,
         T: InCircuitTranscript<F>,
     {

@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{ConstraintSystem, Error},
@@ -32,9 +31,8 @@ use midnight_proofs::{
 
 use crate::{
     CircuitField,
-    field::AssignedNative,
     verifier::{
-        ScalarChip,
+        VerifierField,
         absorbed_vk::AbsorbedVk,
         pcs::{AssignedCommitment, InCircuitPCS, VerifierQuery},
         transcript_gadget::InCircuitTranscript,
@@ -43,14 +41,14 @@ use crate::{
 
 /// The evaluation of a polynomial at a point, both assigned in-circuit.
 #[derive(Clone, Debug)]
-pub(crate) struct Evaluation<F: CircuitField> {
-    point: AssignedNative<F>,
-    eval: AssignedNative<F>,
+pub(crate) struct Evaluation<F: VerifierField> {
+    point: F::AssignedExt,
+    eval: F::AssignedExt,
 }
 
-impl<F: CircuitField> Evaluation<F> {
+impl<F: VerifierField> Evaluation<F> {
     /// The claimed evaluation.
-    pub(crate) fn eval(&self) -> &AssignedNative<F> {
+    pub(crate) fn eval(&self) -> &F::AssignedExt {
         &self.eval
     }
 }
@@ -80,11 +78,11 @@ pub(crate) fn rotations<F: CircuitField>(cs: &ConstraintSystem<F>) -> BTreeSet<R
 ///
 /// It must agree with its off-circuit counterpart in
 /// proofs/src/plonk/argument.rs.
-fn eval_points<F: CircuitField>(
+fn eval_points<F: VerifierField>(
     cs: &ConstraintSystem<F>,
     label: &PolynomialLabel,
-    x_rotations: &BTreeMap<Rotation, AssignedNative<F>>,
-) -> Vec<AssignedNative<F>> {
+    x_rotations: &BTreeMap<Rotation, F::AssignedExt>,
+) -> Vec<F::AssignedExt> {
     let at = |rotation: Rotation| x_rotations[&rotation].clone();
     match label {
         PolynomialLabel::Fixed(i) => cs
@@ -127,14 +125,14 @@ fn eval_points<F: CircuitField>(
 
 /// A group of polynomials read from the transcript as a single commitment.
 #[derive(Clone, Debug)]
-pub(crate) struct Committed<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
+pub(crate) struct Committed<F: VerifierField, PCS: InCircuitPCS<F>> {
     commitment: AssignedCommitment<F, PCS>,
     polynomial_labels: Vec<PolynomialLabel>,
 }
 
 /// Builds the fixed group of the absorbed verifying key, which binds it to the
 /// transcript as reading a commitment from the proof does.
-pub(crate) fn committed_from_key<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>>(
+pub(crate) fn committed_from_key<F: VerifierField, PCS: InCircuitPCS<F>>(
     vk: &AbsorbedVk<'_, F, PCS>,
 ) -> Committed<F, PCS> {
     Committed {
@@ -151,7 +149,7 @@ pub(crate) fn read_committed<F, PCS, T>(
     transcript: &mut T,
 ) -> Result<Committed<F, PCS>, Error>
 where
-    F: CircuitField + WithExtension<Ext = F>,
+    F: VerifierField,
     PCS: InCircuitPCS<F>,
     PCS::Commitment: Hashable<T::Hash>,
     T: InCircuitTranscript<F>,
@@ -170,24 +168,24 @@ where
 /// A [Committed] group whose polynomials have been opened at their evaluation
 /// points.
 #[derive(Clone, Debug)]
-pub(crate) struct Evaluated<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> {
+pub(crate) struct Evaluated<F: VerifierField, PCS: InCircuitPCS<F>> {
     committed: Committed<F, PCS>,
     pub(crate) evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
 }
 
-impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Committed<F, PCS> {
+impl<F: VerifierField, PCS: InCircuitPCS<F>> Committed<F, PCS> {
     /// Reads the evaluation of every polynomial of the group at each of its
     /// evaluation points.
     pub(crate) fn evaluate<T>(
         self,
         layouter: &mut impl Layouter<F>,
-        scalar_chip: &ScalarChip<F>,
+        ext_chip: &F::ExtChip,
         cs: &ConstraintSystem<F>,
-        x_rotations: &BTreeMap<Rotation, AssignedNative<F>>,
+        x_rotations: &BTreeMap<Rotation, F::AssignedExt>,
         transcript: &mut T,
     ) -> Result<Evaluated<F, PCS>, Error>
     where
-        F: Hashable<T::Hash>,
+        F::Ext: Hashable<T::Hash>,
         T: InCircuitTranscript<F>,
     {
         let mut evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F>>> = BTreeMap::new();
@@ -198,7 +196,7 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Committed<F
             for point in eval_points {
                 evals.push(Evaluation {
                     point,
-                    eval: transcript.read(layouter, scalar_chip, &())?,
+                    eval: transcript.read(layouter, ext_chip, &())?,
                 });
             }
 
@@ -216,14 +214,14 @@ impl<F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Committed<F
 
 // "expressions" are implemented in our `expressions/` directory.
 
-impl<'a, F: CircuitField + WithExtension<Ext = F>, PCS: InCircuitPCS<F>> Evaluated<F, PCS> {
+impl<'a, F: VerifierField, PCS: InCircuitPCS<F>> Evaluated<F, PCS> {
     /// Adds the evaluation `eval` at `point` of the group's polynomial `label`,
     /// one derived rather than read from the proof.
     pub(crate) fn insert(
         &mut self,
         label: PolynomialLabel,
-        point: AssignedNative<F>,
-        eval: AssignedNative<F>,
+        point: F::AssignedExt,
+        eval: F::AssignedExt,
     ) {
         self.evals_map.insert(label, vec![Evaluation { point, eval }]);
     }

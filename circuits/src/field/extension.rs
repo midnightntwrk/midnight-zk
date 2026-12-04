@@ -26,8 +26,10 @@ use midnight_proofs::{
 use crate::{
     CircuitField,
     field::{AssignedNative, NativeGadget},
-    instructions::{ArithInstructions, AssertionInstructions, AssignmentInstructions},
-    types::InnerValue,
+    instructions::{
+        ArithInstructions, AssertionInstructions, AssignmentInstructions, ControlFlowInstructions,
+    },
+    types::{AssignedBit, InnerValue},
 };
 
 /// An assigned element of `F::Ext`: its coordinates over `F`.
@@ -273,6 +275,138 @@ impl<F: CircuitField + WithExtension> ArithInstructions<F, AssignedExt<F>> for E
         let pw = self.mul(layouter, &p, &w, None)?;
         self.assert_equal(layouter, &pw, &w)?;
         Ok(w)
+    }
+}
+
+/// Arithmetic over `F::Ext`, whose elements are of type `A`, mixed with the
+/// native field.
+pub trait ExtInstructions<F, A>: ArithInstructions<F, A>
+where
+    F: CircuitField + WithExtension,
+    A: InnerValue<Element = F::Ext>,
+{
+    /// The chip operating with `native`.
+    fn from_native(native: &NativeGadget<F>) -> Self;
+
+    /// The underlying native gadget.
+    fn native(&self) -> &NativeGadget<F>;
+
+    /// The element of the base field `x`, embedded.
+    fn embed(&self, layouter: &mut impl Layouter<F>, x: &AssignedNative<F>) -> Result<A, Error>;
+
+    /// `x · c`, for `c` in the base field.
+    fn scale(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        x: &A,
+        c: &AssignedNative<F>,
+    ) -> Result<A, Error>;
+
+    /// `x` if `bit` is set, `y` otherwise.
+    fn select(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        bit: &AssignedBit<F>,
+        x: &A,
+        y: &A,
+    ) -> Result<A, Error>;
+
+    /// The product of the (non-empty) `xs`.
+    fn mul_many(&self, layouter: &mut impl Layouter<F>, xs: &[A]) -> Result<A, Error>;
+}
+
+impl<F: CircuitField + WithExtension<Ext = F>> ExtInstructions<F, AssignedNative<F>>
+    for NativeGadget<F>
+{
+    fn from_native(native: &NativeGadget<F>) -> Self {
+        native.clone()
+    }
+
+    fn native(&self) -> &NativeGadget<F> {
+        self
+    }
+
+    fn embed(
+        &self,
+        _layouter: &mut impl Layouter<F>,
+        x: &AssignedNative<F>,
+    ) -> Result<AssignedNative<F>, Error> {
+        Ok(x.clone())
+    }
+
+    fn scale(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        x: &AssignedNative<F>,
+        c: &AssignedNative<F>,
+    ) -> Result<AssignedNative<F>, Error> {
+        self.mul(layouter, x, c, None)
+    }
+
+    fn select(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        bit: &AssignedBit<F>,
+        x: &AssignedNative<F>,
+        y: &AssignedNative<F>,
+    ) -> Result<AssignedNative<F>, Error> {
+        ControlFlowInstructions::select(self, layouter, bit, x, y)
+    }
+
+    fn mul_many(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        xs: &[AssignedNative<F>],
+    ) -> Result<AssignedNative<F>, Error> {
+        NativeGadget::mul_many(self, layouter, xs)
+    }
+}
+
+impl<F: CircuitField + WithExtension> ExtInstructions<F, AssignedExt<F>> for ExtChip<F> {
+    fn from_native(native: &NativeGadget<F>) -> Self {
+        ExtChip::new(native)
+    }
+
+    fn native(&self) -> &NativeGadget<F> {
+        &self.native
+    }
+
+    fn embed(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        x: &AssignedNative<F>,
+    ) -> Result<AssignedExt<F>, Error> {
+        ExtChip::embed(self, layouter, x)
+    }
+
+    fn scale(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        x: &AssignedExt<F>,
+        c: &AssignedNative<F>,
+    ) -> Result<AssignedExt<F>, Error> {
+        let coords = x.0.iter().map(|x_i| self.native.mul(layouter, x_i, c, None));
+        Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
+    }
+
+    fn select(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        bit: &AssignedBit<F>,
+        x: &AssignedExt<F>,
+        y: &AssignedExt<F>,
+    ) -> Result<AssignedExt<F>, Error> {
+        let coords = (x.0.iter().zip(&y.0)).map(|(a, b)| self.native.select(layouter, bit, a, b));
+        Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
+    }
+
+    fn mul_many(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        xs: &[AssignedExt<F>],
+    ) -> Result<AssignedExt<F>, Error> {
+        let (first, rest) = xs.split_first().expect("a non-empty product");
+        rest.iter().try_fold(first.clone(), |acc, x| self.mul(layouter, &acc, x, None))
     }
 }
 

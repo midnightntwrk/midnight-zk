@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use ff::Field;
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{Error, Expression},
@@ -20,11 +21,10 @@ use midnight_proofs::{
 };
 
 use crate::{
-    CircuitField,
-    field::AssignedNative,
+    field::ExtInstructions,
     instructions::{ArithInstructions, AssignmentInstructions},
     verifier::{
-        ScalarChip,
+        VerifierField,
         argument::Evaluation,
         utils::{mul_add, try_reduce},
     },
@@ -35,11 +35,11 @@ pub(crate) mod permutation;
 pub(crate) mod trash;
 
 /// The `index`-th evaluation of the polynomial labelled `label`.
-pub(crate) fn eval_at<'a, F: CircuitField>(
+pub(crate) fn eval_at<'a, F: VerifierField>(
     evals_map: &'a BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
     label: &PolynomialLabel,
     index: usize,
-) -> Result<&'a AssignedNative<F>, Error> {
+) -> Result<&'a F::AssignedExt, Error> {
     evals_map
         .get(label)
         .and_then(|evals| evals.get(index))
@@ -52,59 +52,59 @@ pub(crate) fn eval_at<'a, F: CircuitField>(
 /// Every sum (including its negations and scalings) is computed as a single
 /// linear combination, whose terms are the leaves and products of the sum.
 /// Constants are folded into the coefficients.
-pub(crate) fn eval_expression<F: CircuitField>(
+pub(crate) fn eval_expression<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
-    advice: &[AssignedNative<F>],   // advice evals
-    fixed: &[AssignedNative<F>],    // fixed evals
-    instance: &[AssignedNative<F>], // instance evals
+    ext_chip: &F::ExtChip,
+    advice: &[F::AssignedExt],   // advice evals
+    fixed: &[F::AssignedExt],    // fixed evals
+    instance: &[F::AssignedExt], // instance evals
     expr: &Expression<F>,
-) -> Result<AssignedNative<F>, Error> {
+) -> Result<F::AssignedExt, Error> {
     let evals = Evals {
         advice,
         fixed,
         instance,
     };
     let mut terms = vec![];
-    let mut constant = F::ZERO;
+    let mut constant = F::Ext::ZERO;
     add_terms(
         layouter,
-        scalar_chip,
+        ext_chip,
         &evals,
         expr,
-        F::ONE,
+        F::Ext::ONE,
         &mut terms,
         &mut constant,
     )?;
-    scalar_chip.linear_combination(layouter, &terms, constant)
+    ext_chip.linear_combination(layouter, &terms, constant)
 }
 
 /// The advice, fixed and instance evaluations that expressions refer to.
-struct Evals<'a, F: CircuitField> {
-    advice: &'a [AssignedNative<F>],
-    fixed: &'a [AssignedNative<F>],
-    instance: &'a [AssignedNative<F>],
+struct Evals<'a, F: VerifierField> {
+    advice: &'a [F::AssignedExt],
+    fixed: &'a [F::AssignedExt],
+    instance: &'a [F::AssignedExt],
 }
 
 /// Adds `coeff * expr` to the linear combination `sum terms + constant`.
 #[allow(clippy::too_many_arguments)]
-fn add_terms<F: CircuitField>(
+fn add_terms<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
+    ext_chip: &F::ExtChip,
     evals: &Evals<F>,
     expr: &Expression<F>,
-    coeff: F,
-    terms: &mut Vec<(F, AssignedNative<F>)>,
-    constant: &mut F,
+    coeff: F::Ext,
+    terms: &mut Vec<(F::Ext, F::AssignedExt)>,
+    constant: &mut F::Ext,
 ) -> Result<(), Error> {
     let mut add = |e, c, terms: &mut _, constant: &mut _| {
-        add_terms(layouter, scalar_chip, evals, e, c, terms, constant)
+        add_terms(layouter, ext_chip, evals, e, c, terms, constant)
     };
     match expr {
         Expression::Selector(_) => panic!("Virtual selector are removed during optimisation"),
-        Expression::Constant(k) => *constant += coeff * k,
+        Expression::Constant(k) => *constant += coeff * F::Ext::from(*k),
         Expression::Negated(e) => add(e, -coeff, terms, constant)?,
-        Expression::Scaled(e, k) => add(e, coeff * k, terms, constant)?,
+        Expression::Scaled(e, k) => add(e, coeff * F::Ext::from(*k), terms, constant)?,
         Expression::Sum(e1, e2) => {
             add(e1, coeff, terms, constant)?;
             add(e2, coeff, terms, constant)?;
@@ -112,11 +112,11 @@ fn add_terms<F: CircuitField>(
         Expression::Product(..) => {
             let mut scale = coeff;
             let mut factors = vec![];
-            add_factors(layouter, scalar_chip, evals, expr, &mut scale, &mut factors)?;
+            add_factors(layouter, ext_chip, evals, expr, &mut scale, &mut factors)?;
             if factors.is_empty() {
                 *constant += scale
             } else {
-                terms.push((scale, scalar_chip.mul_many(layouter, &factors)?));
+                terms.push((scale, ext_chip.mul_many(layouter, &factors)?));
             }
         }
         Expression::Fixed(q) => terms.push((coeff, evals.fixed[q.index().unwrap()].clone())),
@@ -133,38 +133,38 @@ fn add_terms<F: CircuitField>(
 /// `scale`, and the non-constant ones are pushed to `factors`. Sums are not
 /// expanded: each of them is evaluated (as a linear combination) into a
 /// single factor.
-fn add_factors<F: CircuitField>(
+fn add_factors<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
+    ext_chip: &F::ExtChip,
     evals: &Evals<F>,
     expr: &Expression<F>,
-    scale: &mut F,
-    factors: &mut Vec<AssignedNative<F>>,
+    scale: &mut F::Ext,
+    factors: &mut Vec<F::AssignedExt>,
 ) -> Result<(), Error> {
     match expr {
-        Expression::Constant(k) => *scale *= k,
+        Expression::Constant(k) => *scale *= F::Ext::from(*k),
         Expression::Negated(e) => {
             *scale = -*scale;
-            add_factors(layouter, scalar_chip, evals, e, scale, factors)?
+            add_factors(layouter, ext_chip, evals, e, scale, factors)?
         }
         Expression::Scaled(e, k) => {
-            *scale *= k;
-            add_factors(layouter, scalar_chip, evals, e, scale, factors)?
+            *scale *= F::Ext::from(*k);
+            add_factors(layouter, ext_chip, evals, e, scale, factors)?
         }
         Expression::Product(e1, e2) => {
-            add_factors(layouter, scalar_chip, evals, e1, scale, factors)?;
-            add_factors(layouter, scalar_chip, evals, e2, scale, factors)?;
+            add_factors(layouter, ext_chip, evals, e1, scale, factors)?;
+            add_factors(layouter, ext_chip, evals, e2, scale, factors)?;
         }
         Expression::Sum(..) | Expression::Selector(_) => {
             let sum = eval_expression(
                 layouter,
-                scalar_chip,
+                ext_chip,
                 evals.advice,
                 evals.fixed,
                 evals.instance,
                 expr,
             )?;
-            match scalar_chip.as_constant(&sum) {
+            match ext_chip.as_constant(&sum) {
                 Some(k) => *scale *= k,
                 None => factors.push(sum),
             }
@@ -176,21 +176,21 @@ fn add_factors<F: CircuitField>(
     Ok(())
 }
 
-pub(crate) fn compress_expressions<F: CircuitField>(
+pub(crate) fn compress_expressions<F: VerifierField>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &ScalarChip<F>,
-    advice_evals: &[AssignedNative<F>],
-    fixed_evals: &[AssignedNative<F>],
-    instance_evals: &[AssignedNative<F>],
-    r: &AssignedNative<F>,
+    ext_chip: &F::ExtChip,
+    advice_evals: &[F::AssignedExt],
+    fixed_evals: &[F::AssignedExt],
+    instance_evals: &[F::AssignedExt],
+    r: &F::AssignedExt,
     expressions: &[Expression<F>],
-) -> Result<AssignedNative<F>, Error> {
+) -> Result<F::AssignedExt, Error> {
     let evaluated_expressions = expressions
         .iter()
         .map(|expression| {
             eval_expression::<F>(
                 layouter,
-                scalar_chip,
+                ext_chip,
                 advice_evals,
                 fixed_evals,
                 instance_evals,
@@ -201,6 +201,6 @@ pub(crate) fn compress_expressions<F: CircuitField>(
 
     try_reduce(evaluated_expressions, |acc, eval| {
         // acc := acc * r + eval
-        mul_add(layouter, scalar_chip, &acc, r, &eval)
+        mul_add(layouter, ext_chip, &acc, r, &eval)
     })
 }

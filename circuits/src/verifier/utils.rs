@@ -17,6 +17,8 @@ use std::{
     ops::Range,
 };
 
+use ff::Field;
+use midnight_curves::ff_ext::WithExtension;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -27,10 +29,12 @@ use num_traits::One;
 
 use crate::{
     CircuitField,
-    field::AssignedNative,
+    field::{AssignedNative, ExtInstructions},
     instructions::{
-        ArithInstructions, AssignmentInstructions, FieldInstructions, NativeInstructions,
+        ArithInstructions, AssignmentInstructions, EqualityInstructions, FieldInstructions,
+        NativeInstructions,
     },
+    types::InnerValue,
 };
 
 /// An assigned scalar known to be bounded in the range [0, bound].
@@ -158,18 +162,23 @@ pub(crate) fn truncate<F: CircuitField>(
 ///
 /// If x^n = 1.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_lagrange_polynomials<F: CircuitField>(
+pub fn evaluate_lagrange_polynomials<F, A>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl FieldInstructions<F, AssignedNative<F>>,
+    ext_chip: &impl ExtInstructions<F, A>,
     w: &AssignedNative<F>,
     w_inv: &AssignedNative<F>,
     n_inv: &AssignedNative<F>,
-    x: &AssignedNative<F>,
-    xn: &AssignedNative<F>,
+    x: &A,
+    xn: &A,
     i_indices: Range<i32>,
-) -> Result<Vec<AssignedNative<F>>, Error> {
+) -> Result<Vec<A>, Error>
+where
+    F: CircuitField + WithExtension,
+    A: InnerValue<Element = F::Ext>,
+{
+    let scalar_chip = ext_chip.native();
     // For every i, L_i(X) := (ωⁱ / n) · (Xⁿ - 1) / (X - ωⁱ).
-    let xn_minus_one = scalar_chip.add_constant(layouter, xn, -F::ONE)?;
+    let xn_minus_one = ext_chip.add_constant(layouter, xn, -F::Ext::ONE)?;
 
     i_indices
         .map(|i| {
@@ -178,10 +187,11 @@ pub fn evaluate_lagrange_polynomials<F: CircuitField>(
             } else {
                 scalar_chip.pow(layouter, w_inv, (-i) as u64)?
             };
-            let x_minus_wi = scalar_chip.sub(layouter, x, &wi)?;
-            let quotient = scalar_chip.div(layouter, &xn_minus_one, &x_minus_wi)?;
+            let wi_ext = ext_chip.embed(layouter, &wi)?;
+            let x_minus_wi = ext_chip.sub(layouter, x, &wi_ext)?;
+            let quotient = ext_chip.div(layouter, &xn_minus_one, &x_minus_wi)?;
             let wi_over_n = scalar_chip.mul(layouter, &wi, n_inv, None)?;
-            scalar_chip.mul(layouter, &quotient, &wi_over_n, None)
+            ext_chip.scale(layouter, &quotient, &wi_over_n)
         })
         .collect()
 }
@@ -237,7 +247,7 @@ pub fn evaluate_interpolation_quotient<F: CircuitField>(
         }
         terms.push((-F::ONE, scalar_chip.div(layouter, yi, &den)?));
     }
-    let vanishing = prod::<F>(layouter, scalar_chip, &x_minus_xs)?;
+    let vanishing = prod(layouter, scalar_chip, &x_minus_xs)?;
     terms.push((F::ONE, scalar_chip.div(layouter, q, &vanishing)?));
     scalar_chip.linear_combination(layouter, &terms, F::ZERO)
 }
@@ -301,21 +311,21 @@ pub(crate) fn evaluate_interpolation_quotient_on_cosets<F: CircuitField>(
 }
 
 /// Computes the addition of all the given scalars.
-pub(crate) fn sum<F: CircuitField>(
+pub(crate) fn sum<F: CircuitField, A: InnerValue<Element: Field + From<u64>>>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl ArithInstructions<F, AssignedNative<F>>,
-    terms: &[AssignedNative<F>],
-) -> Result<AssignedNative<F>, Error> {
-    let terms = terms.iter().map(|t| (F::ONE, t.clone())).collect::<Vec<_>>();
-    scalar_chip.linear_combination(layouter, &terms, F::ZERO)
+    scalar_chip: &impl ArithInstructions<F, A>,
+    terms: &[A],
+) -> Result<A, Error> {
+    let terms = terms.iter().map(|t| (A::Element::ONE, t.clone())).collect::<Vec<_>>();
+    scalar_chip.linear_combination(layouter, &terms, A::Element::ZERO)
 }
 
 /// Computes the product of all the given scalars.
-pub(crate) fn prod<F: CircuitField>(
+pub(crate) fn prod<F: CircuitField, A: InnerValue<Element: Field + From<u64>>>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl ArithInstructions<F, AssignedNative<F>>,
-    terms: &[AssignedNative<F>],
-) -> Result<AssignedNative<F>, Error> {
+    scalar_chip: &impl ArithInstructions<F, A>,
+    terms: &[A],
+) -> Result<A, Error> {
     let mut res = terms[0].clone();
     for term in terms.iter().skip(1) {
         res = scalar_chip.mul(layouter, &res, term, None)?;
@@ -329,17 +339,17 @@ pub(crate) fn prod<F: CircuitField>(
 /// # Panics
 ///
 /// If `|terms1| != |terms2|`.
-pub(crate) fn inner_product<F: CircuitField>(
+pub(crate) fn inner_product<F: CircuitField, A: InnerValue<Element: Field + From<u64>>>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl ArithInstructions<F, AssignedNative<F>>,
-    terms1: &[AssignedNative<F>],
-    terms2: &[AssignedNative<F>],
-) -> Result<AssignedNative<F>, Error> {
+    scalar_chip: &impl ArithInstructions<F, A>,
+    terms1: &[A],
+    terms2: &[A],
+) -> Result<A, Error> {
     assert_eq!(terms1.len(), terms2.len());
 
     let mut iter = terms1.iter().zip(terms2.iter());
     let Some((x0, y0)) = iter.next() else {
-        return scalar_chip.assign_fixed(layouter, F::ZERO);
+        return scalar_chip.assign_fixed(layouter, A::Element::ZERO);
     };
     let init = scalar_chip.mul(layouter, x0, y0, None)?;
     iter.try_fold(init, |acc, (xi, yi)| {
@@ -369,19 +379,23 @@ pub(crate) fn pow_of_two<F: CircuitField>(
 /// Squares `x` `k` times in-circuit, i.e. computes `x^(2^k)`, where `k` is an
 /// assigned value known to lie in the range `[0, F::S]` (the field's
 /// 2-adicity).
-pub(crate) fn square_k_times<F: CircuitField>(
+pub(crate) fn square_k_times<F, A>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl FieldInstructions<F, AssignedNative<F>>,
-    x: &AssignedNative<F>,
+    ext_chip: &impl ExtInstructions<F, A>,
+    x: &A,
     k: &AssignedNative<F>,
-) -> Result<AssignedNative<F>, Error> {
+) -> Result<A, Error>
+where
+    F: CircuitField + WithExtension,
+    A: InnerValue<Element = F::Ext>,
+{
     let mut acc = x.clone();
     let mut result = acc.clone();
 
     for i in 1..=F::S as usize {
-        acc = scalar_chip.mul(layouter, &acc, &acc, None)?;
-        let is_k = scalar_chip.is_equal_to_fixed(layouter, k, F::from(i as u64))?;
-        result = scalar_chip.select(layouter, &is_k, &acc, &result)?;
+        acc = ext_chip.mul(layouter, &acc, &acc, None)?;
+        let is_k = ext_chip.native().is_equal_to_fixed(layouter, k, F::from(i as u64))?;
+        result = ext_chip.select(layouter, &is_k, &acc, &result)?;
     }
 
     Ok(result)
@@ -448,21 +462,15 @@ where
 }
 
 /// Computes `x * y + z`.
-pub(crate) fn mul_add<F: CircuitField>(
+pub(crate) fn mul_add<F: CircuitField, A: InnerValue<Element: Field + From<u64>>>(
     layouter: &mut impl Layouter<F>,
-    scalar_chip: &impl ArithInstructions<F, AssignedNative<F>>,
-    x: &AssignedNative<F>,
-    y: &AssignedNative<F>,
-    z: &AssignedNative<F>,
-) -> Result<AssignedNative<F>, Error> {
-    scalar_chip.add_and_mul(
-        layouter,
-        (F::ZERO, x),
-        (F::ZERO, y),
-        (F::ONE, z),
-        F::ZERO,
-        F::ONE,
-    )
+    scalar_chip: &impl ArithInstructions<F, A>,
+    x: &A,
+    y: &A,
+    z: &A,
+) -> Result<A, Error> {
+    let (zero, one) = (A::Element::ZERO, A::Element::ONE);
+    scalar_chip.add_and_mul(layouter, (zero, x), (zero, y), (one, z), zero, one)
 }
 
 /// The `t`-th roots of the points computed so far, keyed by the point (by
