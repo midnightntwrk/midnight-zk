@@ -58,8 +58,10 @@ pub fn digest_elements(digest: &Digest) -> [Goldilocks; 4] {
     })
 }
 
+/// The digest of [`PoseidonGoldilocks`] whose elements are the first 4 of
+/// `elements`.
 #[cfg(feature = "dev-curves")]
-fn elements_digest(elements: &[Goldilocks]) -> Digest {
+pub fn elements_digest(elements: &[Goldilocks]) -> Digest {
     let bytes: Vec<u8> = elements[..4].iter().flat_map(|e| e.encode()).collect();
     bytes.try_into().unwrap()
 }

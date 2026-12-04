@@ -80,14 +80,14 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32, H>
 
     /// The number of rounds committing to a fold, for `f_0` of degree below
     /// `2^k`.
-    fn num_rounds(k: u32) -> u32 {
+    pub fn num_rounds(k: u32) -> u32 {
         (k.saturating_sub(Self::FINAL_LOG_DEGREE).div_ceil(LOG_FOLDING)).saturating_sub(1)
     }
 
     /// The number of leaves opened in round `i`, the least `t` with
     /// `t · log(1/ρ_i) + POW_BITS ≥ SECURITY_BITS` for the rate `ρ_i` of
     /// `f_i`.
-    fn num_queries(i: u32) -> usize {
+    pub fn num_queries(i: u32) -> usize {
         let log_inv_rate = LOG_BLOWUP + i * (LOG_FOLDING - 1);
         Self::SECURITY_BITS.saturating_sub(POW_BITS).div_ceil(log_inv_rate) as usize
     }

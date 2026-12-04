@@ -87,6 +87,13 @@ pub struct FriCommitment {
     pub(crate) labels: Vec<PolynomialLabel>,
 }
 
+impl FriCommitment {
+    /// The Merkle root.
+    pub fn root(&self) -> &Digest {
+        &self.root
+    }
+}
+
 /// A commitment is serialized as its root, or as no bytes if it holds no
 /// polynomial.
 impl ProcessedSerdeObject for FriCommitment {

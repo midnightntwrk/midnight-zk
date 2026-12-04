@@ -38,6 +38,8 @@ mod fflonk;
 mod kzg;
 mod msm;
 pub(crate) mod pcs;
+#[cfg(all(feature = "dev-curves", feature = "hash-based-pcs"))]
+pub mod stir;
 mod traces;
 mod transcript_gadget;
 mod types;
