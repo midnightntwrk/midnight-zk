@@ -44,17 +44,18 @@ use crate::{
     },
 };
 
-/// The [FRI scheme](self).
+/// The [FRI scheme](self), at rate `2^-LOG_BLOWUP`: the ratio between the
+/// degree bound and the size of the evaluation domain.
 #[derive(Clone, Debug)]
-pub struct FriPCS;
+pub struct FriPCS<const LOG_BLOWUP: u32 = 1>;
 
-impl FriPCS {
-    /// The logarithm of the ratio between the size of the evaluation domain
-    /// and the degree bound.
-    pub const LOG_BLOWUP: u32 = 1;
+impl<const LOG_BLOWUP: u32> FriPCS<LOG_BLOWUP> {
+    /// The conjectured security of the low-degree test, in bits.
+    pub const SECURITY_BITS: usize = 100;
 
-    /// The number of FRI queries.
-    pub const NUM_QUERIES: usize = 100;
+    /// The number of FRI queries, the least with
+    /// `NUM_QUERIES · LOG_BLOWUP ≥ SECURITY_BITS`.
+    pub const NUM_QUERIES: usize = Self::SECURITY_BITS.div_ceil(LOG_BLOWUP as usize);
 }
 
 /// The parameters of the [FRI scheme](self): the `k` they were generated for.
@@ -307,7 +308,7 @@ where
     (u64::from_le_bytes(bytes) as usize) & ((1 << bits) - 1)
 }
 
-impl<F> PolynomialCommitmentScheme<F> for FriPCS
+impl<F, const LOG_BLOWUP: u32> PolynomialCommitmentScheme<F> for FriPCS<LOG_BLOWUP>
 where
     F: WithExtension + FieldEncoding,
     F::Ext: FieldEncoding,
@@ -318,7 +319,7 @@ where
     type VerificationGuard = FriGuard;
 
     fn gen_params(k: u32) -> FriParams {
-        assert!(k + Self::LOG_BLOWUP <= F::S, "k is too large for the field");
+        assert!(k + LOG_BLOWUP <= F::S, "k is too large for the field");
         FriParams { k }
     }
 
@@ -349,7 +350,7 @@ where
         );
         let coeffs: Vec<_> = polynomials.par_iter().map(|p| coefficients(p)).collect();
         let coeffs: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
-        let group = commit_group(&coeffs, k + Self::LOG_BLOWUP);
+        let group = commit_group(&coeffs, k + LOG_BLOWUP);
         FriCommitment {
             root: group.tree.root(),
             labels: labels.to_vec(),
@@ -431,7 +432,7 @@ where
             return Err(Error::OpeningError);
         }
         let k = n.trailing_zeros();
-        let log_n = k + Self::LOG_BLOWUP;
+        let log_n = k + LOG_BLOWUP;
         let committed: Vec<_> = (groups.values())
             .map(|polys| {
                 let coeffs: Vec<_> = polys.iter().map(|p| &p[..]).collect();
@@ -497,8 +498,9 @@ where
         transcript.write(&layer[0]).map_err(io_err)?;
 
         // Query phase.
-        let indices: Vec<_> =
-            (0..Self::NUM_QUERIES).map(|_| sample_index::<F, T>(transcript, k)).collect();
+        let indices: Vec<_> = (0..Self::NUM_QUERIES)
+            .map(|_| sample_index::<F, T>(transcript, log_n - 1))
+            .collect();
         for i in indices {
             for group in &committed {
                 for v in leaf_values(&group.ldes, i) {
@@ -548,7 +550,7 @@ where
             transcript.assert_empty().map_err(io_err)?;
             return Ok(FriGuard);
         }
-        let log_n = k + Self::LOG_BLOWUP;
+        let log_n = k + LOG_BLOWUP;
         if log_n > F::S {
             return Err(Error::OpeningError);
         }
@@ -592,8 +594,9 @@ where
         }
         let constant: F::Ext = transcript.read().map_err(io_err)?;
 
-        let indices: Vec<_> =
-            (0..Self::NUM_QUERIES).map(|_| sample_index::<F, T>(transcript, k)).collect();
+        let indices: Vec<_> = (0..Self::NUM_QUERIES)
+            .map(|_| sample_index::<F, T>(transcript, log_n - 1))
+            .collect();
         let omega = root_of_unity::<F>(log_n);
         for i in indices {
             // The openings of the committed groups at the pair `i`.
@@ -603,7 +606,7 @@ where
                     .map(|_| transcript.read::<F>())
                     .collect::<io::Result<Vec<_>>>()
                     .map_err(io_err)?;
-                let path: Vec<_> = (0..k)
+                let path: Vec<_> = (0..log_n - 1)
                     .map(|_| read_digest(transcript))
                     .collect::<io::Result<_>>()
                     .map_err(io_err)?;
@@ -615,7 +618,8 @@ where
             }
 
             // The quotient at `x` and `-x`.
-            let mut x = F::MULTIPLICATIVE_GENERATOR * omega.pow_vartime([bit_reverse(i, k) as u64]);
+            let mut x =
+                F::MULTIPLICATIVE_GENERATOR * omega.pow_vartime([bit_reverse(i, log_n - 1) as u64]);
             let quotient_at = |x: F, row: usize| -> Option<F::Ext> {
                 let mut numerators = vec![F::Ext::ZERO; points.len()];
                 for (j, (group, column)) in positions.iter().enumerate() {
@@ -646,7 +650,7 @@ where
                         .map_err(io_err)?
                         .try_into()
                         .unwrap();
-                    let path: Vec<_> = (0..k as usize - r - 1)
+                    let path: Vec<_> = (0..log_n as usize - r - 2)
                         .map(|_| read_digest(transcript))
                         .collect::<io::Result<_>>()
                         .map_err(io_err)?;
@@ -695,13 +699,13 @@ mod tests {
     /// Opens two groups, one committed in Lagrange form, at two points, and
     /// checks that the proof verifies, and that a wrong evaluation or an
     /// altered byte of the proof is rejected.
-    fn roundtrip<F>()
+    fn roundtrip<F, const LOG_BLOWUP: u32>()
     where
         F: WithExtension + FieldEncoding + TranscriptField<Blake2bState> + Hash + Ord,
         F::Ext: FieldEncoding + TranscriptField<Blake2bState>,
     {
         let k = 4;
-        let params = <FriPCS as PolynomialCommitmentScheme<F>>::gen_params(k);
+        let params = <FriPCS<LOG_BLOWUP> as PolynomialCommitmentScheme<F>>::gen_params(k);
         let random_poly = || (0..1 << k).map(|_| F::random(OsRng)).collect::<Vec<_>>();
         let poly = |values| Polynomial::<F, Coeff> {
             values,
@@ -716,9 +720,12 @@ mod tests {
         };
         let polys_b = [poly(coefficients(&lagrange_b))];
 
-        let commitment_a =
-            FriPCS::commit_many(&params, &polys_a.iter().collect::<Vec<_>>(), &labels_a);
-        let commitment_b = FriPCS::commit_many(&params, &[&lagrange_b], &labels_b);
+        let commitment_a = FriPCS::<LOG_BLOWUP>::commit_many(
+            &params,
+            &polys_a.iter().collect::<Vec<_>>(),
+            &labels_a,
+        );
+        let commitment_b = FriPCS::<LOG_BLOWUP>::commit_many(&params, &[&lagrange_b], &labels_b);
 
         let [x, y] = [(); 2].map(|_| F::Ext::random(OsRng));
         let opened = [
@@ -734,18 +741,18 @@ mod tests {
         let queries: Vec<_> = (opened.iter())
             .map(|(labels, polys, i, z)| ProverQuery::new(labels, polys, *z, labels[*i].clone()))
             .collect();
-        FriPCS::multi_open(&params, &queries, &mut transcript).unwrap();
+        FriPCS::<LOG_BLOWUP>::multi_open(&params, &queries, &mut transcript).unwrap();
         let proof = transcript.finalize();
 
         let verify = |proof: &[u8], evals: &[F::Ext]| {
             let commitments = [&commitment_a, &commitment_a, &commitment_b, &commitment_a];
             let queries: Vec<_> = (opened.iter().zip(commitments).zip(evals))
                 .map(|(((labels, _, i, z), c), e)| {
-                    VerifierQuery::<F, FriPCS>::new(*z, c, labels[*i].clone(), *e)
+                    VerifierQuery::<F, FriPCS<LOG_BLOWUP>>::new(*z, c, labels[*i].clone(), *e)
                 })
                 .collect();
             let mut transcript = T::init_from_bytes(proof);
-            FriPCS::multi_prepare(k, &queries, &mut transcript).is_ok()
+            FriPCS::<LOG_BLOWUP>::multi_prepare(k, &queries, &mut transcript).is_ok()
         };
 
         assert!(verify(&proof, &evals));
@@ -764,12 +771,14 @@ mod tests {
 
     #[test]
     fn test_roundtrip_bls12_381() {
-        roundtrip::<midnight_curves::Fq>();
+        roundtrip::<midnight_curves::Fq, 1>();
     }
 
     #[cfg(feature = "dev-curves")]
     #[test]
     fn test_roundtrip_goldilocks() {
-        roundtrip::<midnight_curves::goldilocks::Goldilocks>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, 1>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, 2>();
+        roundtrip::<midnight_curves::goldilocks::Goldilocks, 3>();
     }
 }
