@@ -354,6 +354,7 @@ fn criterion_benchmark(c: &mut Criterion) {
             let params = PCS::gen_params(k);
             let pk = keygen::<F, PCS>(k, &params);
             let proof = prover(k, &params, &pk);
+            eprintln!("plonk-proof-size/{name}/{k}: {} bytes", proof.len());
             let verifier_params = PCS::get_verifier_params(&params);
 
             verifier_group.bench_with_input(
@@ -376,6 +377,14 @@ fn criterion_benchmark(c: &mut Criterion) {
         c,
         "dummy-goldilocks",
     );
+    #[cfg(all(feature = "fri", feature = "dev-curves"))]
+    {
+        use midnight_curves::goldilocks::Goldilocks;
+        use midnight_proofs::poly::fri::FriPCS;
+        bench_scheme::<Goldilocks, FriPCS<1>>(c, "FRI-goldilocks-rate-1/2");
+        bench_scheme::<Goldilocks, FriPCS<2>>(c, "FRI-goldilocks-rate-1/4");
+        bench_scheme::<Goldilocks, FriPCS<3>>(c, "FRI-goldilocks-rate-1/8");
+    }
 }
 
 criterion_group!(benches, criterion_benchmark);
