@@ -109,10 +109,7 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         )?;
 
         let domain = self.derive_domain(layouter, k, omega)?;
-        let vk = AssignedVk {
-            phase0_commitment,
-            ..self.assemble_vk(cs, domain, transcript_repr)?
-        };
+        let vk = self.assemble_vk(cs, domain, phase0_commitment, transcript_repr)?;
 
         Ok(UnboundVk(vk))
     }

@@ -123,6 +123,11 @@ pub trait InCircuitPCS<F: VerifierField>:
     /// produced by [`Self::multi_prepare`].
     type AssignedVerificationGuard: Clone + Debug;
 
+    /// Whether the commitment of a verifying key to its fixed polynomials is
+    /// assigned from its value and constrained as a public input, after those
+    /// of the key's domain, rather than given by [`Self::fixed_commitment`].
+    const PUBLIC_FIXED_COMMITMENT: bool = false;
+
     /// Creates the fixed (VK-embedded) commitment to the group of `labels`.
     ///
     /// The labels are matched to the group's polynomials in the order given,

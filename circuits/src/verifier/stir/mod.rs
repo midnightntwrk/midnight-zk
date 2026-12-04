@@ -35,21 +35,29 @@ use midnight_proofs::{
     plonk::Error,
     poly::{
         PolynomialLabel,
-        fri::merkle::{Digest, MerkleHash, expand_multi_path},
+        fri::{
+            FriCommitment,
+            merkle::{Digest, MerkleHash, digest_elements, elements_digest, expand_multi_path},
+        },
         stir::StirPCS,
     },
-    transcript::PoseidonGoldilocks as P,
+    transcript::{Hashable, PoseidonGoldilocks as P},
 };
-pub use transcript::StirTranscript;
+pub use transcript::PoseidonGoldilocksTranscriptGadget;
 
 use crate::{
-    field::{AssignedExt, AssignedNative, ExtChip, NativeGadget},
+    field::{AssignedExt, AssignedNative, ExtChip, ExtInstructions, NativeGadget},
     hash::poseidon_goldilocks::{AssignedDigest, PoseidonGoldilocksChip},
     instructions::{
         ArithInstructions, AssertionInstructions, AssignmentInstructions, ControlFlowInstructions,
         DecompositionInstructions,
     },
-    types::{AssignedBit, InnerValue},
+    types::{AssignedBit, InnerValue, Instantiable},
+    verifier::{
+        ScalarChip,
+        pcs::{InCircuitPCS, VerifierQuery},
+        transcript_gadget::{InCircuitHashable, InCircuitTranscript},
+    },
 };
 
 /// The value of `v`, if known.
@@ -108,41 +116,86 @@ impl StirGuard {
 /// polynomials.
 #[derive(Clone, Debug)]
 pub struct StirCommitment {
-    /// The Merkle root.
-    pub root: AssignedDigest,
-    /// The labels of the committed polynomials.
-    pub labels: Vec<PolynomialLabel>,
+    root: AssignedDigest,
+    labels: Vec<PolynomialLabel>,
+}
+
+impl InnerValue for StirCommitment {
+    type Element = FriCommitment;
+
+    fn value(&self) -> Value<FriCommitment> {
+        let root = Value::<Vec<F>>::from_iter(self.root.iter().map(|x| x.value().copied()));
+        root.map(|root| FriCommitment::new(elements_digest(&root), self.labels.clone()))
+    }
+}
+
+impl Instantiable<F> for StirCommitment {
+    fn as_public_input(commitment: &FriCommitment) -> Vec<F> {
+        digest_elements(commitment.root()).to_vec()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn from_public_input(fields: &[F]) -> Option<FriCommitment> {
+        Some(FriCommitment::new(elements_digest(fields), vec![]))
+    }
+}
+
+impl InCircuitHashable<F> for StirCommitment {
+    type Chip = StirChips;
+    type Shape = [PolynomialLabel];
+
+    fn assign_read(
+        layouter: &mut impl Layouter<F>,
+        chips: &StirChips,
+        labels: &[PolynomialLabel],
+        value: Option<FriCommitment>,
+    ) -> Result<Self, Error> {
+        let root = digest_elements(value.as_ref().map_or(&Digest::default(), |c| c.root()));
+        let root = chips.native.assign_many(layouter, &root.map(Value::known))?;
+        Ok(StirCommitment {
+            root: root.try_into().unwrap(),
+            labels: labels.to_vec(),
+        })
+    }
+
+    fn to_input(
+        &self,
+        _layouter: &mut impl Layouter<F>,
+        _chips: &StirChips,
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        Ok(self.root.to_vec())
+    }
 }
 
 /// An in-circuit query: `commitment`'s polynomial `label` at `point` is
 /// `eval`.
 #[derive(Clone, Debug)]
-pub struct StirQuery<'a> {
-    /// The evaluation point.
-    pub point: AssignedExt<F>,
-    /// The commitment of the polynomial.
-    pub commitment: &'a StirCommitment,
-    /// The label of the polynomial in `commitment`.
-    pub label: PolynomialLabel,
-    /// The claimed evaluation.
-    pub eval: AssignedExt<F>,
+struct StirQuery<'a> {
+    point: AssignedExt<F>,
+    commitment: &'a StirCommitment,
+    label: PolynomialLabel,
+    eval: AssignedExt<F>,
 }
 
-/// The chips of the [STIR verifier](self).
+/// The chips of the [STIR verifier](self), for polynomials of `2^k`
+/// coefficients.
 #[derive(Clone, Debug)]
 pub struct StirChips {
     native: NativeGadget<F>,
     ext: ExtChip<F>,
     poseidon: PoseidonGoldilocksChip,
+    k: u32,
 }
 
 impl StirChips {
-    /// The chips operating with `native` and `poseidon`.
-    pub fn new(native: &NativeGadget<F>, poseidon: &PoseidonGoldilocksChip) -> Self {
+    /// The chips operating with `native` and `poseidon`, for polynomials of
+    /// `2^k` coefficients.
+    pub fn new(native: &NativeGadget<F>, poseidon: &PoseidonGoldilocksChip, k: u32) -> Self {
         StirChips {
             native: native.clone(),
             ext: ExtChip::new(native),
             poseidon: poseidon.clone(),
+            k,
         }
     }
 
@@ -188,29 +241,6 @@ impl StirChips {
         let one = self.ext.mul(l, x, &inv, None)?;
         guard.push_ext(&self.ext.add_constant(l, &one, -E::ONE)?);
         Ok(inv)
-    }
-
-    /// `x · b`, for `b` in the base field.
-    fn scale(
-        &self,
-        l: &mut impl Layouter<F>,
-        x: &AssignedExt<F>,
-        b: &AssignedNative<F>,
-    ) -> Result<AssignedExt<F>, Error> {
-        let coords = x.0.iter().map(|c| self.native.mul(l, c, b, None));
-        Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
-    }
-
-    /// `x` if `bit` is set, `y` otherwise.
-    fn select_ext(
-        &self,
-        l: &mut impl Layouter<F>,
-        bit: &AssignedBit<F>,
-        x: &AssignedExt<F>,
-        y: &AssignedExt<F>,
-    ) -> Result<AssignedExt<F>, Error> {
-        let coords = x.0.iter().zip(&y.0).map(|(a, b)| self.native.select(l, bit, a, b));
-        Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
     }
 
     /// The `n` lowest bits of the canonical representation of `x`.
@@ -297,7 +327,7 @@ impl StirChips {
         (0..depth)
             .map(|d| {
                 let digest = path.and_then(|p| p.get(d).copied()).unwrap_or_default();
-                let elements = midnight_proofs::poly::fri::merkle::digest_elements(&digest);
+                let elements = digest_elements(&digest);
                 let assigned = self.native.assign_many(l, &elements.map(Value::known))?;
                 Ok(assigned.try_into().unwrap())
             })
@@ -493,18 +523,18 @@ impl Quotient {
             let product = native.select(l, &repeated[j], &one, &product)?;
             let a_ext = ext.embed(l, a)?;
             let diff_out = ext.sub(l, &a_ext, &r_out)?;
-            let denominator = chips.scale(l, &diff_out, &product)?;
+            let denominator = chips.ext.scale(l, &diff_out, &product)?;
             let inv = chips.inv_ext(l, &denominator, guard)?;
             let weight = ext.mul(l, &folds[j], &inv, None)?;
             let kept =
                 native.linear_combination(l, &[(-F::ONE, repeated[j].clone().into())], F::ONE)?;
-            weights.push(chips.scale(l, &weight, &kept)?);
+            weights.push(chips.ext.scale(l, &weight, &kept)?);
         }
         let mut product_out = ext_one.clone();
         for (b, rep) in points.iter().zip(&repeated) {
             let b_ext = ext.embed(l, b)?;
             let diff = ext.sub(l, &r_out, &b_ext)?;
-            let factor = chips.select_ext(l, rep, &ext_one, &diff)?;
+            let factor = chips.ext.select(l, rep, &ext_one, &diff)?;
             product_out = ext.mul(l, &product_out, &factor, None)?;
         }
         let inv_out = chips.inv_ext(l, &product_out, guard)?;
@@ -519,7 +549,7 @@ impl Quotient {
         for bit in exponent_bits.iter().rev() {
             r_power = ext.mul(l, &r_power, &r_power, None)?;
             let multiplied = ext.mul(l, &r_power, &r, None)?;
-            r_power = chips.select_ext(l, bit, &multiplied, &r_power)?;
+            r_power = chips.ext.select(l, bit, &multiplied, &r_power)?;
         }
 
         Ok(Quotient {
@@ -588,10 +618,10 @@ impl Quotient {
         let x_ext = ext.embed(l, x)?;
         let diff_out = ext.sub(l, &x_ext, &self.r_out)?;
         let inv_out = chips.inv_ext(l, &diff_out, guard)?;
-        let interpolant = chips.scale(l, &AssignedExt(interpolant), &vanishing_inv)?;
+        let interpolant = chips.ext.scale(l, &AssignedExt(interpolant), &vanishing_inv)?;
         let term_out = ext.mul(l, &self.weight_out, &inv_out, None)?;
         let interpolant = ext.add(l, &interpolant, &term_out)?;
-        let all_inv = chips.scale(l, &inv_out, &vanishing_inv)?;
+        let all_inv = chips.ext.scale(l, &inv_out, &vanishing_inv)?;
         let quotient = ext.mul(l, value, &all_inv, None)?;
         let quotient = ext.sub(l, &quotient, &interpolant)?;
 
@@ -602,9 +632,9 @@ impl Quotient {
             let multiplied = native.mul(l, &x_power, x, None)?;
             x_power = native.select(l, bit, &multiplied, &x_power)?;
         }
-        let rx_power = chips.scale(l, &self.r_power, &x_power)?;
+        let rx_power = chips.ext.scale(l, &self.r_power, &x_power)?;
         let numerator = ext.linear_combination(l, &[(-E::ONE, rx_power)], E::ONE)?;
-        let rx = chips.scale(l, &self.r, x)?;
+        let rx = chips.ext.scale(l, &self.r, x)?;
         let denominator = ext.linear_combination(l, &[(-E::ONE, rx)], E::ONE)?;
         let denominator_inv = chips.inv_ext(l, &denominator, guard)?;
         let correction = ext.mul(l, &numerator, &denominator_inv, None)?;
@@ -622,22 +652,25 @@ struct Opened<T> {
 /// Parses the openings of the leaves of `positions` (if known) and their
 /// multi-path, as written by the prover, and returns those of every position.
 /// `read_leaf` reads the values of a leaf.
-fn parse_openings<T: Clone>(
+fn parse_openings<V: Clone, T: InCircuitTranscript<F>>(
     positions: &Option<Vec<usize>>,
     depth: u32,
-    transcript: &mut StirTranscript,
-    mut read_leaf: impl FnMut(&mut StirTranscript, usize) -> Vec<T>,
-    hash: impl Fn(&[T]) -> Digest,
-) -> Vec<Opened<T>> {
+    transcript: &mut T,
+    mut read_leaf: impl FnMut(&mut T, usize) -> Vec<V>,
+    hash: impl Fn(&[V]) -> Digest,
+) -> Vec<Opened<V>>
+where
+    FriCommitment: Hashable<T::Hash>,
+{
     let Some(positions) = positions else {
         return vec![];
     };
     let mut distinct = positions.clone();
     distinct.sort_unstable();
     distinct.dedup();
-    let values: Vec<Vec<T>> = distinct.iter().map(|p| read_leaf(transcript, *p)).collect();
+    let values: Vec<Vec<V>> = distinct.iter().map(|p| read_leaf(transcript, *p)).collect();
     let leaves: Vec<_> = distinct.iter().zip(&values).map(|(p, v)| (*p, hash(v))).collect();
-    let read_digest = || transcript.read_unabsorbed_digest();
+    let read_digest = || transcript.read_unabsorbed::<FriCommitment>().map(|c| *c.root());
     let paths = expand_multi_path::<F, P>(depth, &leaves, read_digest).map(|(_, paths)| paths);
     (positions.iter())
         .map(|p| {
@@ -650,31 +683,114 @@ fn parse_openings<T: Clone>(
         .collect()
 }
 
+/// In-circuit verification of [`StirPCS`] openings, whose commitments are
+/// hashed with Poseidon.
+impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32> InCircuitPCS<F>
+    for StirPCS<LOG_BLOWUP, LOG_FOLDING, POW_BITS, P>
+{
+    type CommitmentChip = StirChips;
+    type AssignedCommitment = StirCommitment;
+    type AssignedVerificationGuard = StirGuard;
+
+    const PUBLIC_FIXED_COMMITMENT: bool = true;
+
+    fn fixed_commitment(_labels: &[PolynomialLabel]) -> StirCommitment {
+        unimplemented!("the fixed commitment of STIR is a Merkle root, assigned as a public input")
+    }
+
+    fn fixed_base_labels(_labels: &[PolynomialLabel]) -> Vec<PolynomialLabel> {
+        unimplemented!("STIR commitments are not made of curve points")
+    }
+
+    fn assign_commitment(
+        layouter: &mut impl Layouter<F>,
+        chips: &StirChips,
+        value: Value<FriCommitment>,
+        labels: &[PolynomialLabel],
+    ) -> Result<StirCommitment, Error> {
+        PolynomialLabel::assert_distinct(labels);
+        let root = value.map(|c| digest_elements(c.root())).transpose_array();
+        let root = chips.native.assign_many(layouter, &root)?;
+        Ok(StirCommitment {
+            root: root.try_into().unwrap(),
+            labels: labels.to_vec(),
+        })
+    }
+
+    fn read_commitment<T>(
+        layouter: &mut impl Layouter<F>,
+        chips: &StirChips,
+        transcript: &mut T,
+        labels: &[PolynomialLabel],
+    ) -> Result<StirCommitment, Error>
+    where
+        FriCommitment: Hashable<T::Hash>,
+        T: InCircuitTranscript<F>,
+    {
+        // An empty group is never written to the transcript.
+        if labels.is_empty() {
+            return StirCommitment::assign_read(layouter, chips, labels, None);
+        }
+        transcript.read(layouter, chips, labels)
+    }
+
+    fn commitment_labels(commitment: &StirCommitment) -> Vec<PolynomialLabel> {
+        commitment.labels.clone()
+    }
+
+    fn multi_prepare<T>(
+        layouter: &mut impl Layouter<F>,
+        chips: &StirChips,
+        _scalar_chip: &ScalarChip<F>,
+        queries: &[VerifierQuery<'_, F, Self>],
+        transcript: &mut T,
+    ) -> Result<StirGuard, Error>
+    where
+        F: Hashable<T::Hash>,
+        E: Hashable<T::Hash>,
+        FriCommitment: Hashable<T::Hash>,
+        T: InCircuitTranscript<F>,
+    {
+        let queries: Vec<_> = (queries.iter())
+            .map(|q| {
+                assert!(q.root_of.is_none(), "STIR does not open at roots");
+                StirQuery {
+                    point: q.point.clone(),
+                    commitment: q.commitment,
+                    label: q.label.clone(),
+                    eval: q.eval.clone(),
+                }
+            })
+            .collect();
+        StirVerifierGadget::<LOG_BLOWUP, LOG_FOLDING, POW_BITS> {
+            chips: chips.clone(),
+        }
+        .multi_prepare(layouter, &queries, transcript)
+    }
+}
+
 /// The in-circuit verifier of [`StirPCS`] openings, with the same parameters.
-#[derive(Clone, Debug)]
-pub struct StirVerifierGadget<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32> {
+struct StirVerifierGadget<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32> {
     chips: StirChips,
 }
 
 impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
     StirVerifierGadget<LOG_BLOWUP, LOG_FOLDING, POW_BITS>
 {
-    /// The verifier operating with `chips`.
-    pub fn new(chips: &StirChips) -> Self {
-        StirVerifierGadget {
-            chips: chips.clone(),
-        }
-    }
-
-    /// The in-circuit counterpart of the off-circuit `multi_prepare` for
-    /// polynomials of `2^k` coefficients.
-    pub fn multi_prepare(
+    /// The in-circuit counterpart of the off-circuit `multi_prepare`.
+    fn multi_prepare<T>(
         &self,
         l: &mut impl Layouter<F>,
-        k: u32,
         queries: &[StirQuery],
-        transcript: &mut StirTranscript,
-    ) -> Result<StirGuard, Error> {
+        transcript: &mut T,
+    ) -> Result<StirGuard, Error>
+    where
+        F: Hashable<T::Hash>,
+        E: Hashable<T::Hash>,
+        FriCommitment: Hashable<T::Hash>,
+        T: InCircuitTranscript<F>,
+    {
+        let k = self.chips.k;
         type S<const A: u32, const B: u32, const C: u32> = StirPCS<A, B, C, P>;
         let chips = &self.chips;
         let (native, ext) = (&chips.native, &chips.ext);
@@ -688,29 +804,30 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
         let arity = 1usize << LOG_FOLDING;
         let generator = native.assign_fixed(l, F::MULTIPLICATIVE_GENERATOR)?;
 
-        let alpha = transcript.squeeze_ext(l, chips)?;
+        let alpha = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
         let deep = Deep::new(l, chips, queries, &alpha)?;
-        let mut root = transcript.read_digest(l, chips)?;
+        let mut root = transcript.read::<StirCommitment>(l, chips, &[])?.root;
         let mut quotient: Option<Quotient> = None;
         let mut degree = 1usize << k;
         for i in 0..=rounds {
             let log_n = log_n - i;
             let omega = root_of_unity(log_n);
-            let beta = transcript.squeeze_ext(l, chips)?;
+            let beta = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
             degree = (degree >> LOG_FOLDING).max(1);
             let (next, last) = if i < rounds {
-                let next_root = transcript.read_digest(l, chips)?;
-                let r_out = transcript.squeeze_ext(l, chips)?;
-                let value = transcript.read_ext(l, chips)?;
+                let next_root = transcript.read::<StirCommitment>(l, chips, &[])?.root;
+                let r_out = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
+                let value = transcript.read::<AssignedExt<F>>(l, ext, &())?;
                 (Some((next_root, r_out, value)), vec![])
             } else {
-                let last =
-                    (0..degree).map(|_| transcript.read_ext(l, chips)).collect::<Result<_, _>>()?;
+                let last = (0..degree)
+                    .map(|_| transcript.read::<AssignedExt<F>>(l, ext, &()))
+                    .collect::<Result<_, _>>()?;
                 (None, last)
             };
             if POW_BITS > 0 {
-                let seed = transcript.squeeze_ext(l, chips)?;
-                let nonce = transcript.read_base(l, chips)?;
+                let seed = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
+                let nonce = transcript.read::<AssignedNative<F>>(l, native, &())?;
                 let values = [seed.0[0].clone(), seed.0[1].clone(), nonce];
                 let digest = chips.poseidon.hash_leaf(l, native, &values)?;
                 let bits = chips.low_bits(l, &digest[0], POW_BITS)?;
@@ -721,7 +838,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             let num_queries = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::num_queries(i);
             let bits = (0..num_queries)
                 .map(|_| {
-                    let x = transcript.squeeze_base(l, chips)?;
+                    let x = transcript.squeeze_challenge::<AssignedNative<F>>(l)?;
                     chips.low_bits(l, &x, log_n)
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
@@ -757,7 +874,11 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                         &positions,
                         log_n,
                         transcript,
-                        |t, _| (0..width).map(|_| t.read_unabsorbed::<F>()).collect(),
+                        |t, _| {
+                            (0..width)
+                                .map(|_| t.read_unabsorbed::<F>().unwrap_or_default())
+                                .collect()
+                        },
                         <P as MerkleHash<F>>::hash_leaf,
                     );
                     for (j, b) in bits.iter().enumerate() {
@@ -795,7 +916,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                                 positions.as_ref().and_then(|p| p.iter().position(|q| *q == pos));
                             match j {
                                 Some(j) if i == 0 => sampled_values[j].unwrap_or_default(),
-                                _ => t.read_unabsorbed::<E>(),
+                                _ => t.read_unabsorbed::<E>().unwrap_or_default(),
                             }
                         })
                         .collect()
@@ -817,7 +938,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     let mut selected = values.clone();
                     for bit in &b[..LOG_FOLDING as usize] {
                         selected = (selected.chunks(2))
-                            .map(|pair| chips.select_ext(l, bit, &pair[1], &pair[0]))
+                            .map(|pair| ext.select(l, bit, &pair[1], &pair[0]))
                             .collect::<Result<_, _>>()?;
                     }
                     guard.push_ext(&ext.sub(l, &selected[0], &sampled[j])?);
@@ -851,7 +972,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
 
             match next {
                 Some((next_root, r_out, value)) => {
-                    let r = transcript.squeeze_ext(l, chips)?;
+                    let r = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
                     quotient = Some(Quotient::new(
                         l, chips, r_out, &value, points, &leaves, &folds, r, &mut guard,
                     )?);
@@ -893,7 +1014,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     let c_inv = subgroup_point(log_n, 2 * s).invert().unwrap();
                     let x_inv = native.mul_by_constant(l, &first_inv, c_inv)?;
                     let diff = ext.sub(l, a, b)?;
-                    let scaled = chips.scale(l, &diff, &x_inv)?;
+                    let scaled = ext.scale(l, &diff, &x_inv)?;
                     let product = ext.mul(l, &beta, &scaled, None)?;
                     ext.linear_combination(
                         l,
@@ -941,11 +1062,14 @@ mod tests {
     use midnight_proofs::{
         circuit::SimpleFloorPlanner,
         dev::{MockProver, cost_model::circuit_model_with},
-        plonk::{Advice, Circuit, Column, ConstraintSystem, Fixed},
+        plonk::{
+            Advice, Circuit, Column, ConstraintSystem, Fixed, VerifyingKey, create_proof,
+            keygen_pk, keygen_vk_with_k, prepare,
+        },
         poly::{
             Coeff, EvaluationDomain, Polynomial, ProverQuery, VerifierQuery,
-            commitment::PolynomialCommitmentScheme,
-            fri::{FriCommitment, merkle::digest_elements},
+            commitment::{Guard, PolynomialCommitmentScheme},
+            fri::FriCommitment,
         },
         transcript::{CircuitTranscript, Transcript},
         utils::arithmetic::eval_polynomial,
@@ -956,7 +1080,9 @@ mod tests {
     use super::*;
     use crate::{
         hash::poseidon_goldilocks::{PoseidonGoldilocksConfig, WIDTH},
+        instructions::PublicInputInstructions,
         testing_utils::FromScratch,
+        verifier::{AssignedVk, VerifierGadget},
     };
 
     /// Two groups of polynomials, the first opened at two points.
@@ -1009,17 +1135,17 @@ mod tests {
             (native, poseidon): Self::Config,
             mut layouter: impl Layouter<F>,
         ) -> Result<(), Error> {
+            type S<const A: u32, const B: u32, const C: u32> = StirPCS<A, B, C, P>;
             let native = NativeGadget::new_from_scratch(&native);
-            let chips = StirChips::new(&native, &PoseidonGoldilocksChip::new(poseidon));
+            let poseidon = PoseidonGoldilocksChip::new(poseidon);
+            let chips = StirChips::new(&native, &poseidon, K);
             let l = &mut layouter;
             let commitments = (self.roots.iter().zip(&self.labels))
                 .map(|(root, labels)| {
-                    let elements = digest_elements(root).map(Value::known);
-                    let root = native.assign_many(l, &elements)?.try_into().unwrap();
-                    Ok(StirCommitment {
-                        root,
-                        labels: labels.clone(),
-                    })
+                    let value = Value::known(FriCommitment::new(*root, labels.clone()));
+                    S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::assign_commitment(
+                        l, &chips, value, labels,
+                    )
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
             let mut points: Vec<(E, AssignedExt<F>)> = vec![];
@@ -1034,16 +1160,22 @@ mod tests {
                     }
                 };
                 let eval = chips.ext().assign(l, Value::known(*eval))?;
-                queries.push(StirQuery {
-                    point,
-                    commitment: &commitments[*group],
-                    label: label.clone(),
-                    eval,
-                });
+                queries.push(crate::verifier::pcs::VerifierQuery::new(
+                    &point,
+                    &commitments[*group],
+                    label.clone(),
+                    &eval,
+                ));
             }
-            let mut transcript = StirTranscript::new(l, &chips, Value::known(self.proof.clone()))?;
-            let verifier = StirVerifierGadget::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::new(&chips);
-            let guard = verifier.multi_prepare(l, K, &queries, &mut transcript)?;
+            let mut transcript = PoseidonGoldilocksTranscriptGadget::new(&poseidon, &native);
+            transcript.init_with_proof(l, Value::known(self.proof.clone()))?;
+            let guard = <S<LOG_BLOWUP, LOG_FOLDING, POW_BITS> as InCircuitPCS<F>>::multi_prepare(
+                l,
+                &chips,
+                &native,
+                &queries,
+                &mut transcript,
+            )?;
             guard.assert(l, &native)?;
             native.load_from_scratch(l)
         }
@@ -1113,7 +1245,7 @@ mod tests {
             .collect();
         let mut transcript = CircuitTranscript::<P>::init_from_bytes(&proof);
         assert!(
-            S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::multi_prepare(
+            <S<LOG_BLOWUP, LOG_FOLDING, POW_BITS> as PolynomialCommitmentScheme<F>>::multi_prepare(
                 K,
                 &verifier_queries,
                 &mut transcript
@@ -1155,6 +1287,127 @@ mod tests {
             circuit.proof.len() / 2,
             circuit.proof.len() - 1,
         ] {
+            let mut altered = circuit.clone();
+            altered.proof[i] ^= 1;
+            assert!(!run(&altered), "altered byte {i} accepted");
+        }
+    }
+
+    /// Proves knowledge of `x` such that `x^3 + x + 5` is the public input.
+    #[derive(Clone, Default)]
+    struct InnerCircuit(Value<F>);
+
+    impl Circuit<F> for InnerCircuit {
+        type Config = <NativeGadget<F> as FromScratch<F>>::Config;
+        type FloorPlanner = SimpleFloorPlanner;
+        type Params = ();
+
+        fn without_witnesses(&self) -> Self {
+            InnerCircuit::default()
+        }
+
+        fn configure(meta: &mut ConstraintSystem<F>) -> Self::Config {
+            let instances = [meta.instance_column(), meta.instance_column()];
+            NativeGadget::configure_from_scratch(meta, &mut vec![], &mut vec![], &instances)
+        }
+
+        fn synthesize(&self, config: Self::Config, mut l: impl Layouter<F>) -> Result<(), Error> {
+            let native = NativeGadget::new_from_scratch(&config);
+            let x = native.assign(&mut l, self.0)?;
+            let x3 = native.pow(&mut l, &x, 3)?;
+            let y = native.linear_combination(&mut l, &[(F::ONE, x3), (F::ONE, x)], F::from(5))?;
+            native.constrain_as_public_input(&mut l, &y)?;
+            native.load_from_scratch(&mut l)
+        }
+    }
+
+    /// Verifies a proof of [`InnerCircuit`] with the verifier gadget.
+    #[derive(Clone)]
+    struct PlonkCircuit<const K: u32> {
+        vk: VerifyingKey<F, StirPCS<3, 2, 4, P>>,
+        instance: F,
+        proof: Vec<u8>,
+    }
+
+    impl<const K: u32> Circuit<F> for PlonkCircuit<K> {
+        type Config = <TestCircuit<3, 2, 4, K> as Circuit<F>>::Config;
+        type FloorPlanner = SimpleFloorPlanner;
+        type Params = ();
+
+        fn without_witnesses(&self) -> Self {
+            self.clone()
+        }
+
+        fn configure(meta: &mut ConstraintSystem<F>) -> Self::Config {
+            TestCircuit::<3, 2, 4, K>::configure(meta)
+        }
+
+        fn synthesize(
+            &self,
+            (native, poseidon): Self::Config,
+            mut layouter: impl Layouter<F>,
+        ) -> Result<(), Error> {
+            let l = &mut layouter;
+            let native = NativeGadget::new_from_scratch(&native);
+            let poseidon = PoseidonGoldilocksChip::new(poseidon);
+            let chips = StirChips::new(&native, &poseidon, K);
+            let verifier = VerifierGadget::<F, StirPCS<3, 2, 4, P>>::new(&chips, &native);
+            let vk = verifier.assign_vk_as_public_input(l, Value::known(&self.vk), self.vk.cs())?;
+            let instance = native.assign(l, Value::known(self.instance))?;
+            let mut transcript = PoseidonGoldilocksTranscriptGadget::new(&poseidon, &native);
+            transcript.init_with_proof(l, Value::known(self.proof.clone()))?;
+            let guard = verifier.prepare(l, &vk, &[], &[&[], &[instance]], &mut transcript)?;
+            guard.assert(l, &native)?;
+            native.load_from_scratch(l)
+        }
+    }
+
+    #[test]
+    fn test_verify_plonk_proof() {
+        const K: u32 = 10;
+        type S = StirPCS<3, 2, 4, P>;
+        let params = <S as PolynomialCommitmentScheme<F>>::gen_params(K);
+        let vk = keygen_vk_with_k(&params, &InnerCircuit::default(), K).unwrap();
+        let pk = keygen_pk(vk.clone(), &InnerCircuit::default()).unwrap();
+        let x = F::from(3);
+        let instance = x * x * x + x + F::from(5);
+        let mut transcript = CircuitTranscript::<P>::init();
+        let rng = ChaCha8Rng::seed_from_u64(0);
+        let circuit = InnerCircuit(Value::known(x));
+        create_proof::<F, S, _, _>(
+            &params,
+            &pk,
+            &circuit,
+            0,
+            &[&[], &[instance]],
+            &mut transcript,
+            rng,
+        )
+        .unwrap();
+        let proof = transcript.finalize();
+        let mut transcript = CircuitTranscript::<P>::init_from_bytes(&proof);
+        let guard = prepare::<F, S, _>(&vk, &[], &[&[], &[instance]], &mut transcript).unwrap();
+        assert!(guard.verify(&()).is_ok());
+
+        let circuit = PlonkCircuit::<K> {
+            vk: vk.clone(),
+            instance,
+            proof,
+        };
+        let model = circuit_model_with(&circuit, 0, |n| 32 * n.min(1));
+        println!("PLONK verifier: {} rows, k = {}", model.rows, model.k);
+        let public_inputs = AssignedVk::<F, S>::as_public_input(&vk);
+        let run = |circuit: &PlonkCircuit<K>| {
+            let prover = MockProver::run(circuit, vec![vec![], public_inputs.clone()]);
+            prover.is_ok_and(|p| p.verify().is_ok())
+        };
+        assert!(run(&circuit));
+
+        let mut wrong_instance = circuit.clone();
+        wrong_instance.instance += F::ONE;
+        assert!(!run(&wrong_instance));
+
+        for i in [0, circuit.proof.len() / 2, circuit.proof.len() - 1] {
             let mut altered = circuit.clone();
             altered.proof[i] ^= 1;
             assert!(!run(&altered), "altered byte {i} accepted");

@@ -20,7 +20,7 @@ use midnight_curves::{ff_ext::WithExtension, pairing::Engine};
 use crate::{
     CircuitField,
     ecc::foreign::weierstrass_chip::ForeignWeierstrassEccChip,
-    field::{ExtInstructions, NativeGadget, extension::AssignedExt},
+    field::{ExtInstructions, NativeGadget},
     types::{AssignedForeignPoint, AssignedNative, InnerValue},
     verifier::transcript_gadget::{InCircuitHashable, InCircuitSampleable},
 };
@@ -46,7 +46,7 @@ impl VerifierField for midnight_curves::Fq {
 
 #[cfg(feature = "dev-curves")]
 impl VerifierField for midnight_curves::goldilocks::Goldilocks {
-    type AssignedExt = AssignedExt<Self>;
+    type AssignedExt = crate::field::AssignedExt<Self>;
     type ExtChip = crate::field::ExtChip<Self>;
 }
 

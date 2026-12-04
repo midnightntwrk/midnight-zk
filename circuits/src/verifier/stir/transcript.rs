@@ -11,131 +11,111 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! The in-circuit transcript of the [STIR verifier](super): a Poseidon sponge,
-//! with an off-circuit reader of the proof.
+//! The in-circuit counterpart of the
+//! [`PoseidonGoldilocks`](midnight_proofs::transcript::PoseidonGoldilocks)
+//! transcript.
 
-use midnight_curves::goldilocks::{Goldilocks as F, GoldilocksExt2 as E};
+use midnight_curves::goldilocks::Goldilocks as F;
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
-    poly::fri::merkle::{Digest, elements_digest},
     transcript::{CircuitTranscript, Hashable, PoseidonGoldilocks as P, Transcript},
 };
 
-use super::StirChips;
 use crate::{
-    field::{AssignedExt, AssignedNative},
-    hash::poseidon_goldilocks::{AssignedDigest, PoseidonGoldilocksSponge},
-    instructions::AssignmentInstructions,
+    field::NativeGadget,
+    hash::poseidon_goldilocks::{PoseidonGoldilocksChip, PoseidonGoldilocksSponge},
+    verifier::transcript_gadget::{InCircuitHashable, InCircuitSampleable, InCircuitTranscript},
 };
 
-/// An in-circuit transcript over a witnessed proof. A value read from the proof
-/// is a witness freely chosen by the prover; the reader only parses the proof.
+/// An in-circuit transcript over a witnessed proof, with the Poseidon sponge
+/// over Goldilocks.
 #[derive(Clone, Debug)]
-pub struct StirTranscript {
-    sponge: PoseidonGoldilocksSponge,
-    reader: CircuitTranscript<P>,
+pub struct PoseidonGoldilocksTranscriptGadget {
+    chip: PoseidonGoldilocksChip,
+    native: NativeGadget<F>,
+    sponge: Option<PoseidonGoldilocksSponge>,
+    reader: Option<CircuitTranscript<P>>,
 }
 
-impl StirTranscript {
-    /// The transcript of `proof`.
-    pub fn new(
+impl PoseidonGoldilocksTranscriptGadget {
+    /// The transcript hashing with `chip`.
+    pub fn new(chip: &PoseidonGoldilocksChip, native: &NativeGadget<F>) -> Self {
+        PoseidonGoldilocksTranscriptGadget {
+            chip: chip.clone(),
+            native: native.clone(),
+            sponge: None,
+            reader: None,
+        }
+    }
+
+    fn sponge(&mut self) -> &mut PoseidonGoldilocksSponge {
+        self.sponge.as_mut().expect("You must init the transcript gadget")
+    }
+
+    fn reader(&mut self) -> &mut CircuitTranscript<P> {
+        self.reader.as_mut().expect("You must init the transcript gadget")
+    }
+}
+
+impl InCircuitTranscript<F> for PoseidonGoldilocksTranscriptGadget {
+    type Hash = P;
+
+    fn init_with_proof(
+        &mut self,
         layouter: &mut impl Layouter<F>,
-        chips: &StirChips,
         proof: Value<Vec<u8>>,
-    ) -> Result<Self, Error> {
+    ) -> Result<(), Error> {
         let mut bytes = vec![];
         proof.map(|p| bytes = p);
-        Ok(StirTranscript {
-            sponge: PoseidonGoldilocksSponge::new(layouter, &chips.poseidon, &chips.native)?,
-            reader: CircuitTranscript::init_from_bytes(&bytes),
-        })
+        self.sponge = Some(PoseidonGoldilocksSponge::new(
+            layouter,
+            &self.chip,
+            &self.native,
+        )?);
+        self.reader = Some(CircuitTranscript::init_from_bytes(&bytes));
+        Ok(())
     }
 
-    /// Absorbs `values`.
-    pub fn absorb(&mut self, values: &[AssignedNative<F>]) {
-        self.sponge.absorb(values)
-    }
-
-    /// Squeezes an element of the base field.
-    pub fn squeeze_base(
+    fn squeeze_challenge<V: InCircuitSampleable<F>>(
         &mut self,
-        l: &mut impl Layouter<F>,
-        _chips: &StirChips,
-    ) -> Result<AssignedNative<F>, Error> {
-        let [x, _] = self.sponge.squeeze(l)?;
-        Ok(x)
+        layouter: &mut impl Layouter<F>,
+    ) -> Result<V, Error> {
+        Ok(V::sample(&self.sponge().squeeze(layouter)?))
     }
 
-    /// Squeezes an element of the extension.
-    pub fn squeeze_ext(
+    fn common<V>(
         &mut self,
-        l: &mut impl Layouter<F>,
-        _chips: &StirChips,
-    ) -> Result<AssignedExt<F>, Error> {
-        Ok(AssignedExt(self.sponge.squeeze(l)?.to_vec()))
+        layouter: &mut impl Layouter<F>,
+        chip: &V::Chip,
+        value: &V,
+    ) -> Result<(), Error>
+    where
+        V::Element: Hashable<P>,
+        V: InCircuitHashable<F>,
+    {
+        let inputs = value.to_input(layouter, chip)?;
+        self.sponge().absorb(&inputs);
+        Ok(())
     }
 
-    /// Reads values, the default one if the proof has ended, and absorbs their
-    /// coordinates.
-    fn read_coords(
+    fn read<V>(
         &mut self,
-        l: &mut impl Layouter<F>,
-        chips: &StirChips,
-        coords: Vec<F>,
-    ) -> Result<Vec<AssignedNative<F>>, Error> {
-        let assigned = chips
-            .native
-            .assign_many(l, &coords.into_iter().map(Value::known).collect::<Vec<_>>())?;
-        self.sponge.absorb(&assigned);
-        Ok(assigned)
+        layouter: &mut impl Layouter<F>,
+        chip: &V::Chip,
+        shape: &V::Shape,
+    ) -> Result<V, Error>
+    where
+        V::Element: Hashable<P>,
+        V: InCircuitHashable<F>,
+    {
+        let read = self.reader().read().ok();
+        let value = V::assign_read(layouter, chip, shape, read)?;
+        self.common(layouter, chip, &value)?;
+        Ok(value)
     }
 
-    /// Reads an element of the base field and absorbs it.
-    pub fn read_base(
-        &mut self,
-        l: &mut impl Layouter<F>,
-        chips: &StirChips,
-    ) -> Result<AssignedNative<F>, Error> {
-        let value = self.reader.read::<F>().unwrap_or_default();
-        Ok(self.read_coords(l, chips, vec![value])?.pop().unwrap())
-    }
-
-    /// Reads an element of the extension and absorbs it.
-    pub fn read_ext(
-        &mut self,
-        l: &mut impl Layouter<F>,
-        chips: &StirChips,
-    ) -> Result<AssignedExt<F>, Error> {
-        let value = self.reader.read::<E>().unwrap_or_default();
-        Ok(AssignedExt(self.read_coords(
-            l,
-            chips,
-            vec![value.c0, value.c1],
-        )?))
-    }
-
-    /// Reads a Merkle digest and absorbs it.
-    pub fn read_digest(
-        &mut self,
-        l: &mut impl Layouter<F>,
-        chips: &StirChips,
-    ) -> Result<AssignedDigest, Error> {
-        let elements: Vec<F> =
-            (0..4).map(|_| self.reader.read::<F>().unwrap_or_default()).collect();
-        Ok(self.read_coords(l, chips, elements)?.try_into().unwrap())
-    }
-
-    /// Reads a value written without absorbing it, the default one if the proof
-    /// has ended.
-    pub(super) fn read_unabsorbed<T: Hashable<P> + Default>(&mut self) -> T {
-        self.reader.read_unabsorbed().unwrap_or_default()
-    }
-
-    /// Reads a Merkle digest written without absorbing it.
-    pub(super) fn read_unabsorbed_digest(&mut self) -> Option<Digest> {
-        let elements: Vec<F> =
-            (0..4).map(|_| self.reader.read_unabsorbed()).collect::<Result<_, _>>().ok()?;
-        Some(elements_digest(&elements))
+    fn read_unabsorbed<V: Hashable<P>>(&mut self) -> Option<V> {
+        self.reader().read_unabsorbed().ok()
     }
 }

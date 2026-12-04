@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, fmt::Debug, iter, marker::PhantomData};
 use ff::Field;
 use midnight_proofs::{
     circuit::{Chip, Layouter, Value},
-    plonk::{ConstraintSystem, Error, QUOTIENT_LIMB_BLINDERS},
+    plonk::{ConstraintSystem, Error},
     poly::{EvaluationDomain, PolynomialLabel, Rotation},
     transcript::Hashable,
 };
@@ -39,7 +39,7 @@ use crate::{
         },
         pcs::{AssignedCommitment, InCircuitPCS, VerifierQuery},
         traces::VerifierTrace,
-        transcript_gadget::InCircuitTranscript,
+        transcript_gadget::{InCircuitHashable, InCircuitTranscript},
         utils::{
             evaluate_lagrange_polynomials, inner_product, mul_add, pow_of_two, square_k_times, sum,
         },
@@ -93,12 +93,16 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, Assigned
         layouter: &mut impl Layouter<F>,
         assigned_vk: &AssignedVk<F, PCS>,
     ) -> Result<Vec<AssignedNative<F>>, Error> {
-        Ok([
+        let mut pi = [
             self.scalar_chip.as_public_input(layouter, &assigned_vk.transcript_repr)?,
             self.scalar_chip.as_public_input(layouter, assigned_vk.k())?,
             self.scalar_chip.as_public_input(layouter, assigned_vk.omega())?,
         ]
-        .concat())
+        .concat();
+        if PCS::PUBLIC_FIXED_COMMITMENT {
+            pi.extend(assigned_vk.phase0_commitment.to_input(layouter, &self.commitment_chip)?);
+        }
+        Ok(pi)
     }
 
     fn constrain_as_public_input(
@@ -115,9 +119,10 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, Assigned
 
 impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
     /// Assigns a verifying key as a public input: its `transcript_repr` and its
-    /// evaluation domain (`k` and `omega`) are assigned in-circuit, the rest is
-    /// taken off-circuit from `cs`. Since `cs` suffices to lay out the circuit,
-    /// `vk` may be unknown (e.g. at keygen).
+    /// evaluation domain (`k` and `omega`) are assigned in-circuit, followed by
+    /// its fixed commitment if [`InCircuitPCS::PUBLIC_FIXED_COMMITMENT`], the
+    /// rest is taken off-circuit from `cs`. Since `cs` suffices to lay out the
+    /// circuit, `vk` may be unknown (e.g. at keygen).
     ///
     /// The domain values `k` and `omega` are *trusted* at this point: this
     /// function does not check that they are consistent (i.e. that `omega` is a
@@ -152,9 +157,22 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         self.scalar_chip.constrain_as_public_input(layouter, &k)?;
         self.scalar_chip.constrain_as_public_input(layouter, &omega)?;
 
+        let labels = cs.fixed_polys_labels();
+        let phase0_commitment = if PCS::PUBLIC_FIXED_COMMITMENT {
+            let value = vk.map(|vk| vk.phase0_commitment().clone());
+            let commitment =
+                PCS::assign_commitment(layouter, &self.commitment_chip, value, &labels)?;
+            for x in commitment.to_input(layouter, &self.commitment_chip)? {
+                self.scalar_chip.constrain_as_public_input(layouter, &x)?;
+            }
+            commitment
+        } else {
+            PCS::fixed_commitment(&labels)
+        };
+
         let domain = self.derive_domain(layouter, k, omega)?;
 
-        self.assemble_vk(cs, domain, transcript_repr)
+        self.assemble_vk(cs, domain, phase0_commitment, transcript_repr)
     }
 
     /// Assigns a verifying key as a constant. All the necessary information is
@@ -174,7 +192,8 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         let k = self.scalar_chip.assign_fixed(layouter, F::from(domain.k() as u64))?;
         let omega = self.scalar_chip.assign_fixed(layouter, domain.get_omega())?;
         let domain = self.derive_domain(layouter, k, omega)?;
-        self.assemble_vk(cs, domain, transcript_repr)
+        let phase0_commitment = PCS::fixed_commitment(&cs.fixed_polys_labels());
+        self.assemble_vk(cs, domain, phase0_commitment, transcript_repr)
     }
 
     /// Completes the assigned domain by deriving `omega_inv` and `n = 2^k` from
@@ -200,6 +219,7 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         &self,
         cs: &ConstraintSystem<F>,
         domain: AssignedEvaluationDomain<F>,
+        phase0_commitment: AssignedCommitment<F, PCS>,
         transcript_repr: AssignedNative<F>,
     ) -> Result<AssignedVk<F, PCS>, Error> {
         if cs.num_selectors() > 0 {
@@ -210,7 +230,7 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
 
         Ok(AssignedVk {
             domain,
-            phase0_commitment: PCS::fixed_commitment(&cs.fixed_polys_labels()),
+            phase0_commitment,
             cs_degree: cs.degree(),
             cs: cs.clone(),
             transcript_repr,
@@ -308,6 +328,8 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
             phase2_labels.push(PolynomialLabel::Trash(argument_index));
         }
 
+        let phase2_labels: Vec<_> =
+            phase2_labels.into_iter().flat_map(argument::coordinates::<F>).collect();
         let phase2_committed =
             argument::read_committed(layouter, &self.commitment_chip, &phase2_labels, transcript)?;
 
@@ -367,8 +389,9 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         // the transcript. The prover splits h(X) into `quotient_poly_degree + 1`
         // limbs, where `quotient_poly_degree = cs_degree - 1`, committed to as one
         // group.
-        let quotient_labels: Vec<_> =
-            (0..assigned_vk.cs_degree).map(PolynomialLabel::QuotientPiece).collect();
+        let quotient_labels: Vec<_> = (0..assigned_vk.cs_degree)
+            .flat_map(|i| argument::coordinates::<F>(PolynomialLabel::QuotientPiece(i)))
+            .collect();
         let quotient_committed = argument::read_committed(
             layouter,
             &self.commitment_chip,
@@ -475,7 +498,8 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
 
         let phase0_evals = &phase0_evaluated.evals_map;
         let phase1_evals = &phase1_evaluated.evals_map;
-        let phase2_evals = &phase2_evaluated.evals_map;
+        let phase2_evals =
+            &argument::combine_coordinates(layouter, ext_chip, &phase2_evaluated.evals_map)?;
 
         // The advice evaluations in the order of `cs.advice_queries`, which is how
         // the identities index them. In the phase1 group, each column's follow the
@@ -614,9 +638,9 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
             .into_iter()
             .for_each(|trash_id| expressions.push(trash_id));
 
-        // h(X) is split into limbs of n - S coefficients, S = QUOTIENT_LIMB_BLINDERS,
-        // so the splitting factor is x^{n-S} = x^n / x^S.
-        let x_pow_s = ext_chip.pow(layouter, &x, QUOTIENT_LIMB_BLINDERS as u64)?;
+        // h(X) is split into limbs of n - S coefficients, for S the quotient limb
+        // blinders, so the splitting factor is x^{n-S} = x^n / x^S.
+        let x_pow_s = ext_chip.pow(layouter, &x, cs.quotient_limb_blinders() as u64)?;
         let splitting_factor = ext_chip.div(layouter, &xn, &x_pow_s)?;
 
         // -nu(x): the identities batched with y by Horner's rule, negated.
@@ -629,9 +653,10 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         // h_0(x) is derived from -nu(x) = (1 - x^n) h(x), for
         // h(x) = h_0(x) + x^{n-S} h_1(x) + ..., so that opening h_0 at it checks
         // the identities.
+        let quotient_evals =
+            argument::combine_coordinates(layouter, ext_chip, &quotient_evaluated.evals_map)?;
         let higher_limbs = {
-            let mut limb_evals =
-                quotient_evaluated.evals_map.values().skip(1).rev().map(|e| e[0].eval());
+            let mut limb_evals = quotient_evals.values().skip(1).rev().map(|e| e[0].eval());
             let last = limb_evals.next().expect("a quotient limb h_1").clone();
             let horner = limb_evals.try_fold(last, |acc, eval| {
                 mul_add(layouter, ext_chip, &acc, &splitting_factor, eval)
@@ -640,8 +665,19 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         };
         let one_minus_xn = ext_chip.linear_combination(layouter, &[(-one, xn)], one)?;
         let h_eval = ext_chip.div(layouter, &neg_nu_eval, &one_minus_xn)?;
-        let h0_eval = ext_chip.sub(layouter, &h_eval, &higher_limbs)?;
-        quotient_evaluated.insert(PolynomialLabel::QuotientPiece(0), x.clone(), h0_eval);
+        let mut h0_eval = ext_chip.sub(layouter, &h_eval, &higher_limbs)?;
+        // The proof holds every coordinate of h_0(x) but the first, which is
+        // derived from them, as the first element of the basis is 1.
+        let h0_labels = argument::coordinates::<F>(PolynomialLabel::QuotientPiece(0));
+        if h0_labels.len() > 1 {
+            let mut terms = vec![(one, h0_eval)];
+            for (i, label) in h0_labels.iter().enumerate().skip(1) {
+                let eval = quotient_evaluated.evals_map[label][0].eval().clone();
+                terms.push((-argument::basis::<F>(i), eval));
+            }
+            h0_eval = ext_chip.linear_combination(layouter, &terms, zero)?;
+        }
+        quotient_evaluated.insert(h0_labels[0].clone(), x.clone(), h0_eval);
 
         // Collect queries that are checked in the multi-open argument
         //

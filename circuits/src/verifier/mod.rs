@@ -117,12 +117,18 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> InnerValue for AssignedVk<F, PCS> {
 impl<F: VerifierField, PCS: InCircuitPCS<F>> Instantiable<F> for AssignedVk<F, PCS> {
     fn as_public_input(vk: &VerifyingKey<F, PCS>) -> Vec<F> {
         let domain = vk.get_domain();
-        [
+        let mut pi = [
             AssignedNative::<F>::as_public_input(&vk.transcript_repr()),
             AssignedNative::<F>::as_public_input(&F::from(domain.k() as u64)),
             AssignedNative::<F>::as_public_input(&domain.get_omega()),
         ]
-        .concat()
+        .concat();
+        if PCS::PUBLIC_FIXED_COMMITMENT {
+            pi.extend(AssignedCommitment::<F, PCS>::as_public_input(
+                vk.phase0_commitment(),
+            ));
+        }
+        pi
     }
 
     /// Always returns `None`: [Self::as_public_input] encodes the verifying key

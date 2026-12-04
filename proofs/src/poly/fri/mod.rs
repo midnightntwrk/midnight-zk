@@ -88,6 +88,11 @@ pub struct FriCommitment {
 }
 
 impl FriCommitment {
+    /// The commitment of Merkle root `root` to the polynomials of `labels`.
+    pub fn new(root: Digest, labels: Vec<PolynomialLabel>) -> Self {
+        FriCommitment { root, labels }
+    }
+
     /// The Merkle root.
     pub fn root(&self) -> &Digest {
         &self.root

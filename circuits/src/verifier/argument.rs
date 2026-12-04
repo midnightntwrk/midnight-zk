@@ -22,6 +22,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ff::Field;
+use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{ConstraintSystem, Error},
@@ -31,6 +33,7 @@ use midnight_proofs::{
 
 use crate::{
     CircuitField,
+    instructions::ArithInstructions,
     verifier::{
         VerifierField,
         absorbed_vk::AbsorbedVk,
@@ -119,8 +122,72 @@ fn eval_points<F: VerifierField>(
         // the `insert` of each `Evaluated`.
         PolynomialLabel::QuotientPiece(0) => vec![],
         PolynomialLabel::QuotientPiece(_) => vec![at(Rotation::cur())],
+        // The verifier derives the first coordinate of h_0(x) from h_0(x) and
+        // the others.
+        PolynomialLabel::Coordinate(label, i) => match **label {
+            PolynomialLabel::QuotientPiece(0) if *i > 0 => vec![at(Rotation::cur())],
+            _ => eval_points(cs, label, x_rotations),
+        },
         _ => unreachable!(),
     }
+}
+
+/// The labels under which the polynomial `label`, whose coefficients are in
+/// the extension, is committed: those of its coordinates, or `label` itself if
+/// the extension is the base field.
+pub(crate) fn coordinates<F: VerifierField>(label: PolynomialLabel) -> Vec<PolynomialLabel> {
+    match F::Ext::DEGREE {
+        1 => vec![label],
+        d => (0..d)
+            .map(|i| PolynomialLabel::Coordinate(Box::new(label.clone()), i))
+            .collect(),
+    }
+}
+
+/// The `i`-th element of the basis of the extension.
+pub(crate) fn basis<F: VerifierField>(i: usize) -> F::Ext {
+    let mut coords = vec![F::ZERO; F::Ext::DEGREE];
+    coords[i] = F::ONE;
+    F::Ext::from_coords(&coords)
+}
+
+/// The evaluations of every polynomial committed through its coordinates,
+/// combined from those of its coordinates.
+pub(crate) fn combine_coordinates<F: VerifierField>(
+    layouter: &mut impl Layouter<F>,
+    ext_chip: &F::ExtChip,
+    evals_map: &BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>,
+) -> Result<BTreeMap<PolynomialLabel, Vec<Evaluation<F>>>, Error> {
+    // Every combined evaluation: its point, and the terms of its linear
+    // combination.
+    type Terms<F> = Vec<(<F as WithExtension>::Ext, <F as VerifierField>::AssignedExt)>;
+    type Combined<F> = Vec<(<F as VerifierField>::AssignedExt, Terms<F>)>;
+    let mut combined: BTreeMap<PolynomialLabel, Combined<F>> = BTreeMap::new();
+    for (label, evals) in evals_map {
+        let (label, e_i) = match label {
+            PolynomialLabel::Coordinate(label, i) => ((**label).clone(), basis::<F>(*i)),
+            _ => (label.clone(), F::Ext::ONE),
+        };
+        let acc = (combined.entry(label))
+            .or_insert_with(|| evals.iter().map(|e| (e.point.clone(), vec![])).collect());
+        for ((_, terms), e) in acc.iter_mut().zip(evals) {
+            terms.push((e_i, e.eval.clone()));
+        }
+    }
+    (combined.into_iter())
+        .map(|(label, evals)| {
+            let evals = (evals.into_iter())
+                .map(|(point, terms)| {
+                    let eval = match terms.as_slice() {
+                        [(c, eval)] if *c == F::Ext::ONE => eval.clone(),
+                        _ => ext_chip.linear_combination(layouter, &terms, F::Ext::ZERO)?,
+                    };
+                    Ok(Evaluation { point, eval })
+                })
+                .collect::<Result<_, Error>>()?;
+            Ok((label, evals))
+        })
+        .collect()
 }
 
 /// A group of polynomials read from the transcript as a single commitment.
