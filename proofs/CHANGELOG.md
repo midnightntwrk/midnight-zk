@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+* BREAKING: `PolynomialCommitmentScheme::commit_many` and `InterleavedCommit::commit_interleaved` take a slice of `poly::CommitPolynomial`, each in its own basis, so one batched commit can mix bases [#639](https://github.com/midnightntwrk/midnight-zk/pull/639)
+* A fflonk chunk is committed with one MSM over the nonzero values of all its polynomials, and the polynomials of a `commit_many` call and the chunks of a `commit_interleaved` call are committed in parallel [#639](https://github.com/midnightntwrk/midnight-zk/pull/639)
+* The polynomials of an evaluation group, and the implicit evaluations of a fflonk opening, are evaluated in parallel, one sequential Horner evaluation per polynomial [#639](https://github.com/midnightntwrk/midnight-zk/pull/639)
+* The trash polynomial of an argument is computed in one pass over the rows with the argument's flat evaluator [#639](https://github.com/midnightntwrk/midnight-zk/pull/639)
 
 ## [0.9.0-rc.2]
 ### Added
