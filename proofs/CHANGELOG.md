@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+* The KZG verifier evaluates the interpolant of a point set with a closed form when the set is made of the `t`-th roots of a few points, as fflonk's are, like the verifier gadget does [#740](https://github.com/midnightntwrk/midnight-zk/pull/740)
 
 ## [0.9.0-rc.2]
 ### Added
