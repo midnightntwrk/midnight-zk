@@ -38,4 +38,4 @@ jobs:
           persist-credentials: false
 
       - name: Scan code
-        uses: midnightntwrk/upload-sarif-github-action@362d0346b194663004cb371e8e8523bd1c910917
+        uses: midnightntwrk/upload-sarif-github-action@ead6c0e0472da1821eb2732eaed3e120a9aaa0ea
