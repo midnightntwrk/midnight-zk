@@ -1012,8 +1012,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     values =
                         quotient.eval_leaf(l, chips, &firsts[j], log_n, &values, &mut guard)?;
                 }
-                let (fold, point) =
-                    self.fold_leaf(l, values, &beta, &firsts[j], log_n, &mut guard)?;
+                let (fold, point) = self.fold_leaf(l, &values, &beta, &firsts[j], &mut guard)?;
                 folds.push(fold);
                 points.push(point);
             }
@@ -1042,41 +1041,14 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
     fn fold_leaf(
         &self,
         l: &mut impl Layouter<F>,
-        mut values: Vec<AssignedExt<F>>,
+        values: &[AssignedExt<F>],
         beta: &AssignedExt<F>,
         first: &AssignedNative<F>,
-        log_n: u32,
         guard: &mut StirGuard,
     ) -> Result<(AssignedExt<F>, AssignedNative<F>), Error> {
         let chips = &self.chips;
-        let (native, ext) = (&chips.native, &chips.ext);
-        let half = E::from(F::TWO_INV);
-        let mut first = first.clone();
-        let mut first_inv = chips.inv_base(l, &first, guard)?;
-        let mut beta = beta.clone();
-        let mut log_n = log_n;
-        while values.len() > 1 {
-            values = (0..values.len() / 2)
-                .map(|s| {
-                    let (a, b) = (&values[2 * s], &values[2 * s + 1]);
-                    let c_inv = subgroup_point(log_n, 2 * s).invert().unwrap();
-                    let x_inv = native.mul_by_constant(l, &first_inv, c_inv)?;
-                    let diff = ext.sub(l, a, b)?;
-                    let scaled = ext.scale(l, &diff, &x_inv)?;
-                    let product = chips.mul(l, &beta, &scaled)?;
-                    ext.linear_combination(
-                        l,
-                        &[(half, a.clone()), (half, b.clone()), (half, product)],
-                        E::ZERO,
-                    )
-                })
-                .collect::<Result<_, Error>>()?;
-            first = native.mul(l, &first, &first, None)?;
-            first_inv = native.mul(l, &first_inv, &first_inv, None)?;
-            beta = chips.mul(l, &beta, &beta)?;
-            log_n -= 1;
-        }
-        Ok((values.pop().unwrap(), first))
+        let first_inv = chips.inv_base(l, first, guard)?;
+        chips.poseidon.fold(l, values, beta, (first, &first_inv))
     }
 }
 

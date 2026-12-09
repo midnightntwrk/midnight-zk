@@ -33,7 +33,7 @@ mod sponge;
 
 use std::ops::{Add, Mul};
 
-use ff::Field;
+use ff::{Field, PrimeField};
 pub use midnight_curves::goldilocks::poseidon::{WIDTH, permutation};
 use midnight_curves::{
     ff_ext::ExtensionField,
@@ -70,6 +70,22 @@ const ZERO_PRODUCTS: usize = 14;
 
 /// The number of coefficients of a product of linear factors.
 pub const LINEAR_FACTOR_SLOTS: usize = 32;
+
+/// The log of the largest number of values folded by
+/// [`PoseidonGoldilocksChip::fold`].
+pub const LOG_MAX_FOLDING: u32 = 4;
+
+/// The columns of `β`, `1 / first` and `first` in the rows of a fold.
+const FOLD_BETA: usize = 2 << LOG_MAX_FOLDING;
+const FOLD_FIRST_INV: usize = FOLD_BETA + 2;
+const FOLD_FIRST: usize = FOLD_BETA + 3;
+
+/// The point at position `j` of the subgroup of order `2^log_n`, in
+/// bit-reversed order.
+fn subgroup_point(log_n: u32, j: usize) -> F {
+    let root = F::ROOT_OF_UNITY.pow_vartime([1u64 << (F::S - log_n)]);
+    root.pow_vartime([(j.reverse_bits() >> (usize::BITS - log_n)) as u64])
+}
 
 /// The number of polynomials of a Horner evaluation.
 const HORNER_POLYS: usize = 2;
@@ -218,6 +234,7 @@ pub struct PoseidonGoldilocksConfig {
     zero_products: Selector,
     linear_factor: Selector,
     interpolation: Selector,
+    fold: [Selector; LOG_MAX_FOLDING as usize],
 }
 
 /// The [Poseidon chip](self).
@@ -241,6 +258,7 @@ impl PoseidonGoldilocksChip {
     ) -> PoseidonGoldilocksConfig {
         let copied = horner_column(HORNER_POLYS - 1, HORNER_TERMS - 1, 1) + 1;
         let copied = copied.max(2 + LINEAR_FACTOR_SLOTS).max(2 + 3 * INNER_PRODUCT_TERMS);
+        let copied = copied.max(FOLD_FIRST + 1);
         advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
         let selector = meta.selector();
         meta.create_gate("Poseidon permutation", |meta| {
@@ -387,6 +405,50 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(zero_products, ids.collect::<Vec<_>>())
         });
 
+        // `n` values at the points `first · c_j`, `β`, `1 / first` and `first`,
+        // then on the next row the `n / 2` values folded with `β` and the
+        // squares of the others, where the `c_j` are the subgroup of order `n`
+        // in bit-reversed order.
+        let fold = core::array::from_fn(|t| {
+            let log_n = t as u32 + 1;
+            let selector = meta.selector();
+            meta.create_gate("fold", |meta| {
+                let [cur, next] =
+                    [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+                let ext = |row: &[Expression<F>; NB_POSEIDON_COLS], i: usize| {
+                    [row[i].clone(), row[i + 1].clone()]
+                };
+                let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
+                    [
+                        a[0].clone() * b[0].clone() + a[1].clone() * b[1].clone() * w,
+                        a[0].clone() * b[1].clone() + a[1].clone() * b[0].clone(),
+                    ]
+                };
+                let beta = ext(&cur, FOLD_BETA);
+                let x_inv = cur[FOLD_FIRST_INV].clone();
+                let mut ids = vec![];
+                for j in 0..1 << (log_n - 1) {
+                    let (a, b) = (ext(&cur, 4 * j), ext(&cur, 4 * j + 2));
+                    let k = (subgroup_point(log_n, 2 * j).invert().unwrap()) * F::TWO_INV;
+                    let d = [a[0].clone() - b[0].clone(), a[1].clone() - b[1].clone()];
+                    let product = mul(beta.clone(), d);
+                    ids.extend((0..2).map(|i| {
+                        next[2 * j + i].clone()
+                            - (a[i].clone() + b[i].clone()) * F::TWO_INV
+                            - product[i].clone() * x_inv.clone() * k
+                    }));
+                }
+                let square = mul(beta.clone(), beta);
+                ids.extend((0..2).map(|i| next[FOLD_BETA + i].clone() - square[i].clone()));
+                ids.extend(
+                    [FOLD_FIRST_INV, FOLD_FIRST]
+                        .map(|c| next[c].clone() - cur[c].clone() * cur[c].clone()),
+                );
+                Constraints::with_selector(selector, ids)
+            });
+            selector
+        });
+
         PoseidonGoldilocksConfig {
             advice,
             selector,
@@ -398,6 +460,7 @@ impl PoseidonGoldilocksChip {
             zero_products,
             linear_factor,
             interpolation,
+            fold,
         }
     }
 
@@ -685,6 +748,76 @@ impl PoseidonGoldilocksChip {
                 }
                 v.truncate(factors.len() + 1);
                 Ok(v)
+            },
+        )
+    }
+
+    /// `values` at the points `first · c_j` folded with `β` down to one
+    /// value, by halves, and `first` to the power of their number, which is
+    /// at most `2^LOG_MAX_FOLDING`, where the `c_j` are the subgroup of that
+    /// order in bit-reversed order.
+    pub fn fold(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        values: &[AssignedExt<F>],
+        beta: &AssignedExt<F>,
+        (first, first_inv): (&AssignedNative<F>, &AssignedNative<F>),
+    ) -> Result<(AssignedExt<F>, AssignedNative<F>), Error> {
+        let config = &self.config;
+        let log_n = values.len().trailing_zeros();
+        assert!(
+            values.len().is_power_of_two() && log_n <= LOG_MAX_FOLDING,
+            "unsupported folding"
+        );
+        layouter.assign_region(
+            || "fold",
+            |mut region| {
+                let mut copy = |cell: &AssignedNative<F>, col: usize| {
+                    cell.copy_advice(|| "input", &mut region, config.advice[col], 0).map(|_| ())
+                };
+                for (j, v) in values.iter().enumerate() {
+                    v.0.iter().enumerate().try_for_each(|(i, c)| copy(c, 2 * j + i))?;
+                }
+                beta.0.iter().enumerate().try_for_each(|(i, c)| copy(c, FOLD_BETA + i))?;
+                copy(first_inv, FOLD_FIRST_INV)?;
+                copy(first, FOLD_FIRST)?;
+                let mut values: Vec<Value<E>> = values.iter().map(|v| v.value()).collect();
+                let (mut beta, mut x_inv, mut x) = (
+                    beta.value(),
+                    first_inv.value().copied(),
+                    first.value().copied(),
+                );
+                let mut out = None;
+                for row in 0..log_n as usize {
+                    let log_n = log_n - row as u32;
+                    config.fold[log_n as usize - 1].enable(&mut region, row)?;
+                    values = (0..values.len() / 2)
+                        .map(|j| {
+                            let k = subgroup_point(log_n, 2 * j).invert().unwrap() * F::TWO_INV;
+                            let (a, b) = (values[2 * j], values[2 * j + 1]);
+                            (a + b).map(|s| s * E::from(F::TWO_INV))
+                                + ((beta * (a - b)).zip(x_inv)).map(|(p, x)| p * E::from(x * k))
+                        })
+                        .collect();
+                    (beta, x_inv, x) = (beta * beta, x_inv * x_inv, x * x);
+                    let mut assign = |v: Value<F>, col: usize| {
+                        let cell =
+                            region.assign_advice(|| "fold", config.advice[col], row + 1, || v)?;
+                        Ok::<_, Error>(AssignedNative::from_cell(cell))
+                    };
+                    let mut cells = vec![];
+                    for (j, v) in values.iter().enumerate() {
+                        for i in 0..2 {
+                            cells.push(assign(v.map(|v| coord(v, i)), 2 * j + i)?);
+                        }
+                    }
+                    for i in 0..2 {
+                        assign(beta.map(|b| coord(b, i)), FOLD_BETA + i)?;
+                    }
+                    assign(x_inv, FOLD_FIRST_INV)?;
+                    out = Some((AssignedExt(cells), assign(x, FOLD_FIRST)?));
+                }
+                Ok(out.expect("at least two values"))
             },
         )
     }
