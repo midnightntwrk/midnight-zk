@@ -8,6 +8,8 @@
 //! crates (<https://github.com/0xPolygonZero/plonky2>), Copyright (c) 2022 The
 //! Plonky2 Authors, licensed under MIT or Apache-2.0.
 
+#[cfg(target_arch = "x86_64")]
+pub mod avx512;
 pub mod poseidon;
 
 use core::{
@@ -33,6 +35,7 @@ const EPSILON: u64 = 0xffff_ffff;
 
 /// An element of the Goldilocks field.
 #[derive(Clone, Copy, Default)]
+#[repr(transparent)]
 pub struct Goldilocks(u64);
 
 impl core::fmt::Debug for Goldilocks {
