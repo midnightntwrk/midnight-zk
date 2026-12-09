@@ -35,7 +35,7 @@ use crate::{
     verifier::{
         AssignedEvaluationDomain, AssignedVk, ScalarChip, VerifierField, VerifyingKey, argument,
         expressions::{
-            eval_expression, lookup::lookup_expressions, permutation::permutation_expressions,
+            eval_expressions, lookup::lookup_expressions, permutation::permutation_expressions,
             trash::trash_expressions,
         },
         pcs::{AssignedCommitment, InCircuitPCS, VerifierQuery},
@@ -553,21 +553,17 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
         let l_blind = sum(layouter, ext_chip, &l_evals[1..=nr_blinding_factors])?;
         let l_0 = l_evals[1 + nr_blinding_factors].clone();
 
-        let mut expressions = Vec::new();
         // Evaluate polys from (custom) gates
-        for gate in cs.gates().iter() {
-            for poly in gate.polynomials().iter() {
-                let eval = eval_expression::<F>(
-                    layouter,
-                    ext_chip,
-                    &advice_evals,
-                    &fixed_evals,
-                    &instance_evals,
-                    poly,
-                )?;
-                expressions.push(eval);
-            }
-        }
+        let polys: Vec<_> =
+            cs.gates().iter().flat_map(|gate| gate.polynomials()).cloned().collect();
+        let mut expressions = eval_expressions::<F>(
+            layouter,
+            ext_chip,
+            &advice_evals,
+            &fixed_evals,
+            &instance_evals,
+            &polys,
+        )?;
 
         // Evaluate polys from permutation argument
         permutation_expressions(

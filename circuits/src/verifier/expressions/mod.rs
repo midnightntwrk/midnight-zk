@@ -11,7 +11,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::BTreeMap;
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, HashMap},
+};
 
 use ff::Field;
 use midnight_proofs::{
@@ -60,17 +63,42 @@ pub(crate) fn eval_expression<F: VerifierField>(
     instance: &[F::AssignedExt], // instance evals
     expr: &Expression<F>,
 ) -> Result<F::AssignedExt, Error> {
+    let exprs = core::slice::from_ref(expr);
+    let mut evals = eval_expressions(layouter, ext_chip, advice, fixed, instance, exprs)?;
+    Ok(evals.pop().unwrap())
+}
+
+/// [`eval_expression`] for every expression of `exprs`, computing every
+/// distinct product of theirs once.
+pub(crate) fn eval_expressions<F: VerifierField>(
+    layouter: &mut impl Layouter<F>,
+    ext_chip: &F::ExtChip,
+    advice: &[F::AssignedExt],
+    fixed: &[F::AssignedExt],
+    instance: &[F::AssignedExt],
+    exprs: &[Expression<F>],
+) -> Result<Vec<F::AssignedExt>, Error> {
     let evals = Evals {
         advice,
         fixed,
         instance,
+        products: RefCell::new(HashMap::new()),
     };
+    (exprs.iter()).map(|expr| eval_with(layouter, ext_chip, &evals, expr)).collect()
+}
+
+fn eval_with<F: VerifierField>(
+    layouter: &mut impl Layouter<F>,
+    ext_chip: &F::ExtChip,
+    evals: &Evals<F>,
+    expr: &Expression<F>,
+) -> Result<F::AssignedExt, Error> {
     let mut terms = vec![];
     let mut constant = F::Ext::ZERO;
     add_terms(
         layouter,
         ext_chip,
-        &evals,
+        evals,
         expr,
         F::Ext::ONE,
         &mut terms,
@@ -84,6 +112,9 @@ struct Evals<'a, F: VerifierField> {
     advice: &'a [F::AssignedExt],
     fixed: &'a [F::AssignedExt],
     instance: &'a [F::AssignedExt],
+    /// The products computed so far, by the identifier of their expression,
+    /// as their constant factor and the product of the others.
+    products: RefCell<HashMap<String, (F::Ext, Option<F::AssignedExt>)>>,
 }
 
 /// Adds `coeff * expr` to the linear combination `sum terms + constant`.
@@ -110,13 +141,25 @@ fn add_terms<F: VerifierField>(
             add(e2, coeff, terms, constant)?;
         }
         Expression::Product(..) => {
-            let mut scale = coeff;
-            let mut factors = vec![];
-            add_factors(layouter, ext_chip, evals, expr, &mut scale, &mut factors)?;
-            if factors.is_empty() {
-                *constant += scale
-            } else {
-                terms.push((scale, ext_chip.mul_many(layouter, &factors)?));
+            let id = expr.identifier();
+            let cached = evals.products.borrow().get(&id).cloned();
+            let (scale, product) = match cached {
+                Some(cached) => cached,
+                None => {
+                    let mut scale = F::Ext::ONE;
+                    let mut factors = vec![];
+                    add_factors(layouter, ext_chip, evals, expr, &mut scale, &mut factors)?;
+                    let product = match factors.is_empty() {
+                        true => None,
+                        false => Some(ext_chip.mul_many(layouter, &factors)?),
+                    };
+                    evals.products.borrow_mut().insert(id, (scale, product.clone()));
+                    (scale, product)
+                }
+            };
+            match product {
+                None => *constant += coeff * scale,
+                Some(product) => terms.push((coeff * scale, product)),
             }
         }
         Expression::Fixed(q) => terms.push((coeff, evals.fixed[q.index().unwrap()].clone())),
@@ -156,14 +199,7 @@ fn add_factors<F: VerifierField>(
             add_factors(layouter, ext_chip, evals, e2, scale, factors)?;
         }
         Expression::Sum(..) | Expression::Selector(_) => {
-            let sum = eval_expression(
-                layouter,
-                ext_chip,
-                evals.advice,
-                evals.fixed,
-                evals.instance,
-                expr,
-            )?;
+            let sum = eval_with(layouter, ext_chip, evals, expr)?;
             match ext_chip.as_constant(&sum) {
                 Some(k) => *scale *= k,
                 None => factors.push(sum),
