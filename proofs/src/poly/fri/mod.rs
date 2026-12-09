@@ -18,10 +18,12 @@
 pub mod merkle;
 
 use std::{
+    any::{Any, TypeId},
     collections::BTreeMap,
-    hash::Hash,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     marker::PhantomData,
+    sync::{Arc, Mutex},
 };
 
 use blake2b_simd::State as Blake2bState;
@@ -302,14 +304,56 @@ pub(crate) struct CommittedGroup<F> {
     pub(crate) tree: MerkleTree,
 }
 
+/// The groups committed most recently, by [`fingerprint`], the most recent
+/// last, so that an opening reuses the evaluations and tree of its groups.
+#[allow(clippy::type_complexity)]
+static COMMITTED: Mutex<Vec<(u64, Arc<dyn Any + Send + Sync>)>> = Mutex::new(vec![]);
+
+/// The number of groups kept in [`COMMITTED`].
+const COMMITTED_CAPACITY: usize = 8;
+
+/// A digest of the commitment of `coeffs` with `H`, on a domain of size
+/// `2^log_n`, with `width` rows per leaf.
+fn fingerprint<F: PrimeField, H: MerkleHash<F>>(coeffs: &[&[F]], log_n: u32, width: usize) -> u64 {
+    let columns: Vec<u64> = (coeffs.par_iter())
+        .map(|c| {
+            let mut hasher = DefaultHasher::new();
+            c.iter().for_each(|x| hasher.write(x.to_repr().as_ref()));
+            hasher.finish()
+        })
+        .collect();
+    let mut hasher = DefaultHasher::new();
+    (TypeId::of::<(F, H)>(), log_n, width, columns).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The evaluations and tree of the group of polynomials of coefficients
+/// `coeffs`, as in [`commit`], computed again only if they are not among the
+/// most recent ones.
 pub(crate) fn commit_group<F: PrimeField, H: MerkleHash<F>>(
     coeffs: &[&[F]],
     log_n: u32,
     width: usize,
-) -> CommittedGroup<F> {
+) -> Arc<CommittedGroup<F>> {
+    let key = fingerprint::<F, H>(coeffs, log_n, width);
+    let mut cache = COMMITTED.lock().unwrap();
+    if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
+        let entry = cache.remove(i);
+        cache.push(entry.clone());
+        if let Ok(group) = entry.1.downcast::<CommittedGroup<F>>() {
+            return group;
+        }
+    }
+    drop(cache);
     let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n)).collect();
     let tree = merkle_tree::<F, F, H>(&ldes, width);
-    CommittedGroup { ldes, tree }
+    let group = Arc::new(CommittedGroup { ldes, tree });
+    let mut cache = COMMITTED.lock().unwrap();
+    cache.push((key, group.clone()));
+    if cache.len() > COMMITTED_CAPACITY {
+        cache.remove(0);
+    }
+    group
 }
 
 /// The evaluations, as in [`lde`], of the polynomial over `E` of coefficients
