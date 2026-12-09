@@ -197,18 +197,21 @@ impl Form {
 
 /// The S-box inputs and the output of the partial rounds, as forms in their
 /// input and S-box outputs.
-fn partial_forms() -> (Vec<Form>, Vec<Form>) {
-    let len = WIDTH + PARTIAL_ROUNDS;
-    let mut state: Vec<_> = (0..WIDTH).map(|i| Form::var(i, len)).collect();
-    let mut inputs = vec![];
-    for j in 0..PARTIAL_ROUNDS {
-        let rc = round_constants(HALF_FULL_ROUNDS + j);
-        state.iter_mut().zip(rc).for_each(|(f, c)| f.constant += c);
-        inputs.push(state[0].clone());
-        state[0] = Form::var(WIDTH + j, len);
-        state = mds_layer(&state, Form::linear);
-    }
-    (inputs, state)
+fn partial_forms() -> &'static (Vec<Form>, Vec<Form>) {
+    static FORMS: std::sync::OnceLock<(Vec<Form>, Vec<Form>)> = std::sync::OnceLock::new();
+    FORMS.get_or_init(|| {
+        let len = WIDTH + PARTIAL_ROUNDS;
+        let mut state: Vec<_> = (0..WIDTH).map(|i| Form::var(i, len)).collect();
+        let mut inputs = vec![];
+        for j in 0..PARTIAL_ROUNDS {
+            let rc = round_constants(HALF_FULL_ROUNDS + j);
+            state.iter_mut().zip(rc).for_each(|(f, c)| f.constant += c);
+            inputs.push(state[0].clone());
+            state[0] = Form::var(WIDTH + j, len);
+            state = mds_layer(&state, Form::linear);
+        }
+        (inputs, state)
+    })
 }
 
 /// The full round `round` of `state`, passing every output to `cell`.
