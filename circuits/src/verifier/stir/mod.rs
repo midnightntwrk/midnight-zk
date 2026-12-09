@@ -193,7 +193,7 @@ impl StirChips {
     pub fn new(native: &NativeGadget<F>, poseidon: &PoseidonGoldilocksChip, k: u32) -> Self {
         StirChips {
             native: native.clone(),
-            ext: ExtChip::new(native),
+            ext: ExtChip::with_mul(native, poseidon.ext_mul()),
             poseidon: poseidon.clone(),
             k,
         }
@@ -216,7 +216,7 @@ impl StirChips {
         a: &AssignedExt<F>,
         b: &AssignedExt<F>,
     ) -> Result<AssignedExt<F>, Error> {
-        self.poseidon.mul(l, a, b)
+        self.ext.mul(l, a, b, None)
     }
 
     /// The inverse of `x`, witnessed, recording that its product with `x` is

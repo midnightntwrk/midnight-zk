@@ -20,7 +20,8 @@ use ff::Field;
 use midnight_curves::ff_ext::{ExtensionField, WithExtension};
 use midnight_proofs::{
     circuit::{Layouter, Value},
-    plonk::Error,
+    plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Selector},
+    poly::Rotation,
 };
 
 use crate::{
@@ -45,10 +46,56 @@ impl<F: CircuitField + WithExtension> InnerValue for AssignedExt<F> {
     }
 }
 
-/// A chip for arithmetic over `F::Ext`, on top of a [`NativeGadget`].
+/// A gate for products in `F::Ext` in one row: the coordinates of `a`, of `b`
+/// and of `a · b`.
+#[derive(Clone, Debug)]
+pub struct ExtMulConfig {
+    advice: Vec<Column<Advice>>,
+    selector: Selector,
+}
+
+impl ExtMulConfig {
+    /// The gate on the first `3 · F::Ext::DEGREE` columns of `advice`, which
+    /// must have equality enabled.
+    pub fn configure<F: CircuitField + WithExtension>(
+        meta: &mut ConstraintSystem<F>,
+        advice: &[Column<Advice>],
+    ) -> Self {
+        let d = F::Ext::DEGREE;
+        let advice = advice[..3 * d].to_vec();
+        let selector = meta.selector();
+        // table[j][l]: the coordinates of `e_j · e_l`.
+        let table: Vec<_> = (0..d).map(|j| ExtChip::<F>::scaled_basis(unit::<F>(j))).collect();
+        meta.create_gate("extension product", |meta| {
+            let v: Vec<_> = advice.iter().map(|c| meta.query_advice(*c, Rotation::cur())).collect();
+            let ids = (0..d).map(|i| {
+                (0..d).flat_map(|j| (0..d).map(move |l| (j, l))).fold(
+                    v[2 * d + i].clone(),
+                    |acc, (j, l)| match table[j][l][i] {
+                        c if c == F::ZERO => acc,
+                        c => acc - v[j].clone() * v[d + l].clone() * c,
+                    },
+                )
+            });
+            Constraints::with_selector(selector, ids.collect::<Vec<_>>())
+        });
+        ExtMulConfig { advice, selector }
+    }
+}
+
+/// The basis element `e_j` of `F::Ext`.
+fn unit<F: CircuitField + WithExtension>(j: usize) -> F::Ext {
+    let mut coords = vec![F::ZERO; F::Ext::DEGREE];
+    coords[j] = F::ONE;
+    F::Ext::from_coords(&coords)
+}
+
+/// A chip for arithmetic over `F::Ext`, on top of a [`NativeGadget`], with
+/// products in one row if it has an [`ExtMulConfig`].
 #[derive(Clone, Debug)]
 pub struct ExtChip<F: CircuitField> {
     native: NativeGadget<F>,
+    mul: Option<ExtMulConfig>,
 }
 
 impl<F: CircuitField + WithExtension> ExtChip<F> {
@@ -56,7 +103,43 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
     pub fn new(native: &NativeGadget<F>) -> Self {
         ExtChip {
             native: native.clone(),
+            mul: None,
         }
+    }
+
+    /// The chip operating with `native`, with products in the gate `mul`.
+    pub fn with_mul(native: &NativeGadget<F>, mul: &ExtMulConfig) -> Self {
+        ExtChip {
+            native: native.clone(),
+            mul: Some(mul.clone()),
+        }
+    }
+
+    /// The product of `x` and `y` in the gate `config`.
+    fn mul_in_gate(
+        layouter: &mut impl Layouter<F>,
+        config: &ExtMulConfig,
+        x: &AssignedExt<F>,
+        y: &AssignedExt<F>,
+    ) -> Result<AssignedExt<F>, Error> {
+        let d = F::Ext::DEGREE;
+        let product = x.value().zip(y.value()).map(|(x, y)| x * y);
+        layouter.assign_region(
+            || "extension product",
+            |mut region| {
+                config.selector.enable(&mut region, 0)?;
+                for (cell, col) in x.0.iter().chain(&y.0).zip(&config.advice) {
+                    cell.copy_advice(|| "factor", &mut region, *col, 0)?;
+                }
+                let coords = (0..d).map(|i| {
+                    let v = product.map(|p| p.coord(i));
+                    let col = config.advice[2 * d + i];
+                    let cell = region.assign_advice(|| "product", col, 0, || v)?;
+                    Ok(AssignedNative::from_cell(cell))
+                });
+                Ok(AssignedExt(coords.collect::<Result<_, Error>>()?))
+            },
+        )
     }
 
     /// The underlying native gadget.
@@ -80,9 +163,7 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
     fn scaled_basis(c: F::Ext) -> Vec<Vec<F>> {
         (0..F::Ext::DEGREE)
             .map(|j| {
-                let mut unit = vec![F::ZERO; F::Ext::DEGREE];
-                unit[j] = F::ONE;
-                let e = c * F::Ext::from_coords(&unit);
+                let e = c * unit::<F>(j);
                 (0..F::Ext::DEGREE).map(|i| e.coord(i)).collect()
             })
             .collect()
@@ -194,14 +275,14 @@ impl<F: CircuitField + WithExtension> ArithInstructions<F, AssignedExt<F>> for E
         if let Some(c) = self.as_constant(y) {
             return self.linear_combination(layouter, &[(k * c, x.clone())], F::Ext::ZERO);
         }
+        if let (Some(config), None) = (&self.mul, multiplying_constant) {
+            return Self::mul_in_gate(layouter, config, x, y);
+        }
         let d = F::Ext::DEGREE;
         // products[i]: the coordinate i of k · e_j · e_l, with j and l.
         let mut products = vec![vec![]; d];
         for j in 0..d {
-            let mut unit = vec![F::ZERO; d];
-            unit[j] = F::ONE;
-            for (l, coords) in Self::scaled_basis(k * F::Ext::from_coords(&unit)).iter().enumerate()
-            {
+            for (l, coords) in Self::scaled_basis(k * unit::<F>(j)).iter().enumerate() {
                 for (i, c) in coords.iter().enumerate().filter(|(_, c)| **c != F::ZERO) {
                     products[i].push((*c, j, l));
                 }
@@ -412,10 +493,13 @@ impl<F: CircuitField + WithExtension> ExtInstructions<F, AssignedExt<F>> for Ext
 
 #[cfg(any(test, feature = "testing"))]
 impl<F: CircuitField + WithExtension> crate::testing_utils::FromScratch<F> for ExtChip<F> {
-    type Config = <NativeGadget<F> as crate::testing_utils::FromScratch<F>>::Config;
+    type Config = (
+        <NativeGadget<F> as crate::testing_utils::FromScratch<F>>::Config,
+        ExtMulConfig,
+    );
 
     fn new_from_scratch(config: &Self::Config) -> Self {
-        ExtChip::new(&NativeGadget::new_from_scratch(config))
+        ExtChip::with_mul(&NativeGadget::new_from_scratch(&config.0), &config.1)
     }
 
     fn configure_from_scratch(
@@ -424,7 +508,15 @@ impl<F: CircuitField + WithExtension> crate::testing_utils::FromScratch<F> for E
         fixed_columns: &mut Vec<midnight_proofs::plonk::Column<midnight_proofs::plonk::Fixed>>,
         instance_columns: &[midnight_proofs::plonk::Column<midnight_proofs::plonk::Instance>; 2],
     ) -> Self::Config {
-        NativeGadget::configure_from_scratch(meta, advice_columns, fixed_columns, instance_columns)
+        let native = NativeGadget::configure_from_scratch(
+            meta,
+            advice_columns,
+            fixed_columns,
+            instance_columns,
+        );
+        let columns: Vec<_> = (0..3 * F::Ext::DEGREE).map(|_| meta.advice_column()).collect();
+        columns.iter().for_each(|c| meta.enable_equality(*c));
+        (native, ExtMulConfig::configure(meta, &columns))
     }
 
     fn load_from_scratch(&self, layouter: &mut impl Layouter<F>) -> Result<(), Error> {

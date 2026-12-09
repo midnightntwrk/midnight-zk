@@ -84,6 +84,11 @@ impl<F: VerifierField, PCS: InCircuitPCS<F>> VerifierGadget<F, PCS> {
             _pcs: PhantomData,
         }
     }
+
+    /// The gadget with `ext_chip` for arithmetic over the extension.
+    pub fn with_ext_chip(self, ext_chip: F::ExtChip) -> Self {
+        Self { ext_chip, ..self }
+    }
 }
 
 impl<F: VerifierField, PCS: InCircuitPCS<F>> PublicInputInstructions<F, AssignedVk<F, PCS>>

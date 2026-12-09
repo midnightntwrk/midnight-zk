@@ -50,7 +50,7 @@ use midnight_proofs::{
 pub use sponge::{AssignedDigest, PoseidonGoldilocksSponge, RATE};
 
 use crate::{
-    field::{AssignedExt, AssignedNative},
+    field::{AssignedExt, AssignedNative, ExtMulConfig},
     types::{AssignedBit, InnerValue},
 };
 
@@ -197,7 +197,7 @@ pub struct PoseidonGoldilocksConfig {
     selector: Selector,
     swap: Selector,
     inner_product: Selector,
-    mul: Selector,
+    ext_mul: ExtMulConfig,
     horner: Selector,
 }
 
@@ -266,19 +266,7 @@ impl PoseidonGoldilocksChip {
             });
             Constraints::with_selector(inner_product, ids.collect::<Vec<_>>())
         });
-        // `a`, `b` and `a b` in the extension `F[X] / (X^2 - w)`.
-        let x: E = ExtensionField::<F>::from_coords(&[F::ZERO, F::ONE]);
-        let w = coord(x.square(), 0);
-        let mul = meta.selector();
-        meta.create_gate("extension product", |meta| {
-            let [a0, a1, b0, b1, c0, c1] =
-                [0, 1, 2, 3, 4, 5].map(|i| meta.query_advice(advice[i], Rotation::cur()));
-            let ids = [
-                c0 - (a0.clone() * b0.clone() + a1.clone() * b1.clone() * w),
-                c1 - (a0 * b1 + a1 * b0),
-            ];
-            Constraints::with_selector(mul, ids.to_vec())
-        });
+        let ext_mul = ExtMulConfig::configure(meta, &advice);
 
         // A point `x`, an accumulator `acc` and coefficients `c_1, c_2, ...`,
         // then `(((acc x + c_1) x + c_2) x + ...)` on the next row.
@@ -298,7 +286,7 @@ impl PoseidonGoldilocksChip {
             selector,
             swap,
             inner_product,
-            mul,
+            ext_mul,
             horner,
         }
     }
@@ -428,30 +416,9 @@ impl PoseidonGoldilocksChip {
         )
     }
 
-    /// The product of `a` and `b` in the extension, in a region of 1 row.
-    pub fn mul(
-        &self,
-        layouter: &mut impl Layouter<F>,
-        a: &AssignedExt<F>,
-        b: &AssignedExt<F>,
-    ) -> Result<AssignedExt<F>, Error> {
-        let config = &self.config;
-        let product = a.value().zip(b.value()).map(|(a, b)| a * b);
-        layouter.assign_region(
-            || "extension product",
-            |mut region| {
-                config.mul.enable(&mut region, 0)?;
-                for (i, cell) in a.0.iter().chain(&b.0).enumerate() {
-                    cell.copy_advice(|| "factor", &mut region, config.advice[i], 0)?;
-                }
-                let coords = (0..2).map(|i| {
-                    let v = product.map(|p| coord(p, i));
-                    let cell = region.assign_advice(|| "product", config.advice[4 + i], 0, || v)?;
-                    Ok(AssignedNative::from_cell(cell))
-                });
-                Ok(AssignedExt(coords.collect::<Result<_, Error>>()?))
-            },
-        )
+    /// The gate for products in the extension, on the columns of the chip.
+    pub fn ext_mul(&self) -> &ExtMulConfig {
+        &self.config.ext_mul
     }
 
     /// `Σ_i coeffs[i] x^i`, where `zero` is a cell constrained to zero.

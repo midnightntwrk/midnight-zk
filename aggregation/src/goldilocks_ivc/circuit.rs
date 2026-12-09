@@ -175,7 +175,8 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
         );
 
         let stir_chips = StirChips::new(&native, &poseidon, self.k);
-        let verifier = VerifierGadget::<F, PCS<LOG_BLOWUP>>::new(&stir_chips, &native);
+        let verifier = VerifierGadget::<F, PCS<LOG_BLOWUP>>::new(&stir_chips, &native)
+            .with_ext_chip(stir_chips.ext().clone());
         let self_vk = verifier.assign_vk_as_public_input(l, self.vk.as_ref(), &self.cs)?;
 
         let witness = self.witness.as_ref();
