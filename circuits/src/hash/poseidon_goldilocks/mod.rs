@@ -23,8 +23,9 @@
 //! value is an affine form in the cells and in the S-box outputs `u^7`, of
 //! degree 7.
 //!
-//! The columns of the chip also hold the rows of other gates: a row swapping
-//! the children of a Merkle node, before the permutation that compresses them,
+//! The columns of the chip also hold the rows of other gates: Merkle paths, in
+//! which the input of a permutation is the swap of the first elements of the
+//! previous row and of a sibling held in the free cells of its second row,
 //! rows of inner products between elements of the extension and of the native
 //! field, products in the extension, and Horner evaluations of polynomials over
 //! the extension at native points.
@@ -100,7 +101,11 @@ fn horner_column(p: usize, j: usize, i: usize) -> usize {
 const NB_CELLS: usize = WIDTH * (2 * HALF_FULL_ROUNDS + 2) + PARTIAL_ROUNDS - 1;
 
 /// The number of advice columns of the chip.
-pub const NB_POSEIDON_COLS: usize = WIDTH + (NB_CELLS - 2 * WIDTH).div_ceil(2);
+pub const NB_POSEIDON_COLS: usize = WIDTH + (NB_CELLS + 5 - 2 * WIDTH).div_ceil(2);
+
+/// The first of the 5 free columns of the second row of a permutation, which
+/// hold the sibling and the bit of a Merkle node.
+const SIBLING_COL: usize = NB_CELLS - NB_POSEIDON_COLS;
 
 /// The row and column of the `i`-th cell of a permutation. The cells other
 /// than the input and output fill the first row, then the second one.
@@ -260,6 +265,7 @@ impl PoseidonGoldilocksChip {
         let copied = copied.max(2 + LINEAR_FACTOR_SLOTS).max(2 + 3 * INNER_PRODUCT_TERMS);
         let copied = copied.max(FOLD_FIRST + 1);
         advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
+        meta.enable_equality(advice[SIBLING_COL + 4]);
         let selector = meta.selector();
         meta.create_gate("Poseidon permutation", |meta| {
             let cells: Vec<_> = (0..NB_CELLS)
@@ -278,17 +284,22 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(selector, ids)
         });
 
-        // A node, its sibling and a bit, then the input of their compression.
+        // The input of the compression of a Merkle node, the first 4 elements
+        // of the previous row, with its sibling and bit in the next row.
         let swap = meta.selector();
-        meta.create_gate("Merkle swap", |meta| {
-            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
-            let (node, sibling, bit) = (&cur[..4], &cur[4..8], cur[8].clone());
-            let mut ids = vec![bit.clone() * (bit.clone() - Expression::Constant(F::ONE))];
+        meta.create_gate("Merkle node", |meta| {
+            let [prev, cur, next] =
+                [-1, 0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let (sibling, bit) = (
+                &next[SIBLING_COL..SIBLING_COL + 4],
+                next[SIBLING_COL + 4].clone(),
+            );
+            let mut ids = vec![];
             for i in 0..4 {
-                let left = node[i].clone() + bit.clone() * (sibling[i].clone() - node[i].clone());
-                ids.push(next[i].clone() - left.clone());
-                ids.push(next[4 + i].clone() - (node[i].clone() + sibling[i].clone() - left));
-                ids.push(next[8 + i].clone());
+                let left = prev[i].clone() + bit.clone() * (sibling[i].clone() - prev[i].clone());
+                ids.push(cur[i].clone() - left.clone());
+                ids.push(cur[4 + i].clone() - (prev[i].clone() + sibling[i].clone() - left));
+                ids.push(cur[8 + i].clone());
             }
             Constraints::with_selector(swap, ids)
         });
@@ -495,38 +506,61 @@ impl PoseidonGoldilocksChip {
         Ok(output.try_into().unwrap())
     }
 
-    /// The first 4 elements of the permutation of the children of a Merkle
-    /// node followed by zeros, where the children are `node` and `sibling`,
-    /// swapped if `bit` is set, in a region of 3 rows.
-    pub fn hash_swapped(
+    /// The root of the Merkle tree in which `leaf` has the path `siblings`,
+    /// with the children of a node swapped if its bit of `bits` is set, in a
+    /// region of `1 + 2 · bits.len()` rows.
+    pub fn merkle_root(
         &self,
         layouter: &mut impl Layouter<F>,
-        node: &[AssignedNative<F>; 4],
-        sibling: &[AssignedNative<F>; 4],
-        bit: &AssignedBit<F>,
+        leaf: &[AssignedNative<F>; 4],
+        bits: &[AssignedBit<F>],
+        siblings: &[Value<[F; 4]>],
     ) -> Result<[AssignedNative<F>; 4], Error> {
         let config = &self.config;
-        let bit: AssignedNative<F> = bit.clone().into();
         layouter.assign_region(
-            || "Merkle node",
+            || "Merkle path",
             |mut region| {
-                config.swap.enable(&mut region, 0)?;
-                for (i, cell) in node.iter().chain(sibling).chain([&bit]).enumerate() {
-                    cell.copy_advice(|| "node", &mut region, config.advice[i], 0)?;
+                let mut node = leaf.clone();
+                for (i, cell) in leaf.iter().enumerate() {
+                    cell.copy_advice(|| "leaf", &mut region, config.advice[i], 0)?;
                 }
-                let value = |cells: &[AssignedNative<F>]| {
-                    Value::<Vec<F>>::from_iter(cells.iter().map(|c| c.value().copied()))
-                };
-                let input = value(node).zip(value(sibling)).zip(bit.value()).map(|((n, s), b)| {
-                    let (l, r) = if *b == F::ONE { (s, n) } else { (n, s) };
-                    [l, r, vec![F::ZERO; WIDTH - 8]].concat()
-                });
-                for i in 0..WIDTH {
-                    let v = input.as_ref().map(|v| v[i]);
-                    region.assign_advice(|| "input", config.advice[i], 1, || v)?;
+                for (level, (bit, sibling)) in bits.iter().zip(siblings).enumerate() {
+                    let offset = 1 + 2 * level;
+                    config.swap.enable(&mut region, offset)?;
+                    for i in 0..4 {
+                        let v = sibling.map(|s| s[i]);
+                        region.assign_advice(
+                            || "sibling",
+                            config.advice[SIBLING_COL + i],
+                            offset + 1,
+                            || v,
+                        )?;
+                    }
+                    let bit: AssignedNative<F> = bit.clone().into();
+                    bit.copy_advice(
+                        || "bit",
+                        &mut region,
+                        config.advice[SIBLING_COL + 4],
+                        offset + 1,
+                    )?;
+                    let node_value =
+                        Value::<Vec<F>>::from_iter(node.iter().map(|c| c.value().copied()));
+                    let input = (node_value.zip(*sibling).zip(bit.value())).map(|((n, s), b)| {
+                        let (l, r) = if *b == F::ONE {
+                            (s.to_vec(), n)
+                        } else {
+                            (n, s.to_vec())
+                        };
+                        [l, r, vec![F::ZERO; WIDTH - 8]].concat()
+                    });
+                    for i in 0..WIDTH {
+                        let v = input.as_ref().map(|v| v[i]);
+                        region.assign_advice(|| "input", config.advice[i], offset, || v)?;
+                    }
+                    let output = self.assign_permutation(&mut region, offset, input)?;
+                    node = core::array::from_fn(|i| output[i].clone());
                 }
-                let output = self.assign_permutation(&mut region, 1, input)?;
-                Ok(core::array::from_fn(|i| output[i].clone()))
+                Ok(node)
             },
         )
     }

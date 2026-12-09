@@ -291,21 +291,6 @@ impl StirChips {
         Ok(acc)
     }
 
-    /// The root of the tree in which `leaf` has the path `siblings`, at the
-    /// index of little-endian `bits`.
-    fn merkle_root(
-        &self,
-        l: &mut impl Layouter<F>,
-        mut node: AssignedDigest,
-        bits: &[AssignedBit<F>],
-        siblings: &[AssignedDigest],
-    ) -> Result<AssignedDigest, Error> {
-        for (bit, sibling) in bits.iter().zip(siblings) {
-            node = self.poseidon.hash_swapped(l, &node, sibling, bit)?;
-        }
-        Ok(node)
-    }
-
     /// Records that `root` is the root of the tree in which the leaf of
     /// `values` has the path `siblings` at the index of `bits`.
     fn check_path(
@@ -313,31 +298,25 @@ impl StirChips {
         l: &mut impl Layouter<F>,
         values: &[AssignedNative<F>],
         bits: &[AssignedBit<F>],
-        siblings: &[AssignedDigest],
+        siblings: &[Value<[F; 4]>],
         root: &AssignedDigest,
         guard: &mut StirGuard,
     ) -> Result<(), Error> {
         let leaf = self.poseidon.hash_leaf(l, &self.native, values)?;
-        let computed = self.merkle_root(l, leaf, bits, siblings)?;
+        let computed = self.poseidon.merkle_root(l, &leaf, bits, siblings)?;
         for (a, b) in computed.iter().zip(root) {
             guard.zeros.push(self.native.sub(l, a, b)?);
         }
         Ok(())
     }
 
-    /// Assigns the digests of `path`, or `depth` default digests.
-    fn assign_path(
-        &self,
-        l: &mut impl Layouter<F>,
-        path: Option<&Vec<Digest>>,
-        depth: usize,
-    ) -> Result<Vec<AssignedDigest>, Error> {
+    /// The digests of `path`, or `depth` default digests.
+    fn path_values(path: Option<&Vec<Digest>>, depth: usize) -> Vec<Value<[F; 4]>> {
         (0..depth)
             .map(|d| {
-                let digest = path.and_then(|p| p.get(d).copied()).unwrap_or_default();
-                let elements = digest_elements(&digest);
-                let assigned = self.native.assign_many(l, &elements.map(Value::known))?;
-                Ok(assigned.try_into().unwrap())
+                Value::known(digest_elements(
+                    &path.and_then(|p| p.get(d).copied()).unwrap_or_default(),
+                ))
             })
             .collect()
     }
@@ -938,11 +917,8 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                             .map(|c| Value::known(o.map_or(F::ZERO, |o| o.values[c])))
                             .collect();
                         let values = native.assign_many(l, &values)?;
-                        let path = chips.assign_path(
-                            l,
-                            o.and_then(|o| o.path.as_ref()),
-                            log_n as usize,
-                        )?;
+                        let path =
+                            StirChips::path_values(o.and_then(|o| o.path.as_ref()), log_n as usize);
                         chips.check_path(l, &values, b, &path, &commitment.root, &mut guard)?;
                         rows[j].push(values);
                     }
@@ -995,11 +971,10 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     guard.push_ext(&ext.sub(l, &selected[0], &sampled[j])?);
                 }
                 let coords: Vec<_> = values.iter().flat_map(|v| v.0.clone()).collect();
-                let path = chips.assign_path(
-                    l,
+                let path = StirChips::path_values(
                     o.and_then(|o| o.path.as_ref()),
                     (log_n - LOG_FOLDING) as usize,
-                )?;
+                );
                 chips.check_path(
                     l,
                     &coords,
