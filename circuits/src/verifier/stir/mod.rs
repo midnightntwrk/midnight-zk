@@ -288,12 +288,7 @@ impl StirChips {
         siblings: &[AssignedDigest],
     ) -> Result<AssignedDigest, Error> {
         for (bit, sibling) in bits.iter().zip(siblings) {
-            let mut left = node.clone();
-            let mut right = sibling.clone();
-            for i in 0..4 {
-                (left[i], right[i]) = self.native.cond_swap(l, bit, &node[i], &sibling[i])?;
-            }
-            node = self.poseidon.hash_node(l, &self.native, &left, &right)?;
+            node = self.poseidon.hash_swapped(l, &node, sibling, bit)?;
         }
         Ok(node)
     }
@@ -441,33 +436,20 @@ impl<'a> Deep<'a> {
     ) -> Result<AssignedExt<F>, Error> {
         let mut sum: Option<AssignedExt<F>> = None;
         for ((z, at_z), eval) in self.points.iter().zip(&self.evals) {
-            // `Σ α^j f_j(x)` over the queries at `z`, coordinate by coordinate.
-            let numerator = (0..2)
-                .map(|i| {
-                    let terms: Vec<_> = (at_z.iter())
-                        .map(|(j, alpha_j)| {
-                            let (g, c) = self.positions[*j];
-                            (alpha_j.0[i].clone(), rows[g][c].clone())
-                        })
-                        .collect();
-                    let mut acc = chips.native.neg(l, &eval.0[i])?;
-                    for (a, f) in terms {
-                        acc = chips.native.add_and_mul(
-                            l,
-                            (F::ZERO, &a),
-                            (F::ZERO, &f),
-                            (F::ONE, &acc),
-                            F::ZERO,
-                            F::ONE,
-                        )?;
-                    }
-                    Ok(acc)
+            // `Σ α^j f_j(x)` over the queries at `z`, minus their evaluation.
+            let terms: Vec<_> = (at_z.iter())
+                .map(|(j, alpha_j)| {
+                    let (g, c) = self.positions[*j];
+                    (alpha_j.clone(), rows[g][c].clone())
                 })
-                .collect::<Result<Vec<_>, Error>>()?;
+                .collect();
+            let neg_eval = chips.ext.neg(l, eval)?;
+            let zero = chips.native.assign_fixed(l, F::ZERO)?;
+            let numerator = chips.poseidon.inner_product(l, &zero, &neg_eval, &terms)?;
             let x_ext = chips.ext.embed(l, x)?;
             let denominator = chips.ext.sub(l, &x_ext, z)?;
             let inv = chips.inv_ext(l, &denominator, guard)?;
-            let term = chips.ext.mul(l, &AssignedExt(numerator), &inv, None)?;
+            let term = chips.ext.mul(l, &numerator, &inv, None)?;
             sum = Some(match sum {
                 Some(s) => chips.ext.add(l, &s, &term)?,
                 None => term,

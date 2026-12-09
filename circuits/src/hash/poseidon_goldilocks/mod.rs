@@ -22,6 +22,11 @@
 //! but the first one, and the state after the partial rounds. Every other
 //! value is an affine form in the cells and in the S-box outputs `u^7`, of
 //! degree 7.
+//!
+//! The columns of the chip also hold the rows of two other gates: a row
+//! swapping the children of a Merkle node, before the permutation that
+//! compresses them, and rows of inner products between elements of the
+//! extension and of the native field.
 
 mod sponge;
 
@@ -34,13 +39,19 @@ use midnight_curves::goldilocks::{
     poseidon::{HALF_FULL_ROUNDS, PARTIAL_ROUNDS, mds, round_constants},
 };
 use midnight_proofs::{
-    circuit::{Layouter, Value},
+    circuit::{Layouter, Region, Value},
     plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Expression, Selector},
     poly::Rotation,
 };
 pub use sponge::{AssignedDigest, PoseidonGoldilocksSponge, RATE};
 
-use crate::field::AssignedNative;
+use crate::{
+    field::{AssignedExt, AssignedNative},
+    types::AssignedBit,
+};
+
+/// The number of terms of an inner product per row.
+const INNER_PRODUCT_TERMS: usize = 3;
 
 /// The number of cells of a permutation, its input and output included.
 const NB_CELLS: usize = WIDTH * (2 * HALF_FULL_ROUNDS + 2) + PARTIAL_ROUNDS - 1;
@@ -172,6 +183,8 @@ fn run<T: Elem>(input: &[T], mut cell: impl FnMut(T) -> T) {
 pub struct PoseidonGoldilocksConfig {
     advice: [Column<Advice>; NB_POSEIDON_COLS],
     selector: Selector,
+    swap: Selector,
+    inner_product: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -211,7 +224,165 @@ impl PoseidonGoldilocksChip {
             });
             Constraints::with_selector(selector, ids)
         });
-        PoseidonGoldilocksConfig { advice, selector }
+
+        // A node, its sibling and a bit, then the input of their compression.
+        let swap = meta.selector();
+        meta.create_gate("Merkle swap", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let (node, sibling, bit) = (&cur[..4], &cur[4..8], cur[8].clone());
+            let mut ids = vec![bit.clone() * (bit.clone() - Expression::Constant(F::ONE))];
+            for i in 0..4 {
+                let left = node[i].clone() + bit.clone() * (sibling[i].clone() - node[i].clone());
+                ids.push(next[i].clone() - left.clone());
+                ids.push(next[4 + i].clone() - (node[i].clone() + sibling[i].clone() - left));
+                ids.push(next[8 + i].clone());
+            }
+            Constraints::with_selector(swap, ids)
+        });
+
+        // An accumulator `acc`, then terms `(e_j, f_j)`, then `acc + Σ e_j f_j` on
+        // the next row, coordinate by coordinate.
+        let inner_product = meta.selector();
+        meta.create_gate("inner product", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let ids = (0..2).map(|i| {
+                let terms = (0..INNER_PRODUCT_TERMS)
+                    .map(|j| cur[2 + 3 * j + i].clone() * cur[4 + 3 * j].clone());
+                next[i].clone() - terms.fold(cur[i].clone(), |acc, t| acc + t)
+            });
+            Constraints::with_selector(inner_product, ids.collect::<Vec<_>>())
+        });
+        PoseidonGoldilocksConfig {
+            advice,
+            selector,
+            swap,
+            inner_product,
+        }
+    }
+
+    /// Assigns the permutation of `input` from row `offset` of `region`, whose
+    /// input cells must be assigned and constrained by the caller.
+    fn assign_permutation(
+        &self,
+        region: &mut Region<'_, F>,
+        offset: usize,
+        input: Value<Vec<F>>,
+    ) -> Result<[AssignedNative<F>; WIDTH], Error> {
+        let config = &self.config;
+        config.selector.enable(region, offset)?;
+        let values = input.map(|input| {
+            let mut cells = input.clone();
+            run(&input, |x| {
+                cells.push(x);
+                x
+            });
+            cells
+        });
+        let mut output = vec![];
+        for i in WIDTH..NB_CELLS {
+            let (row, col) = position(i);
+            let value = values.as_ref().map(|v| v[i]);
+            let cell =
+                region.assign_advice(|| "cell", config.advice[col], offset + row, || value)?;
+            if i >= NB_CELLS - WIDTH {
+                output.push(AssignedNative::from_cell(cell));
+            }
+        }
+        Ok(output.try_into().unwrap())
+    }
+
+    /// The first 4 elements of the permutation of the children of a Merkle
+    /// node followed by zeros, where the children are `node` and `sibling`,
+    /// swapped if `bit` is set, in a region of 3 rows.
+    pub fn hash_swapped(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        node: &[AssignedNative<F>; 4],
+        sibling: &[AssignedNative<F>; 4],
+        bit: &AssignedBit<F>,
+    ) -> Result<[AssignedNative<F>; 4], Error> {
+        let config = &self.config;
+        let bit: AssignedNative<F> = bit.clone().into();
+        layouter.assign_region(
+            || "Merkle node",
+            |mut region| {
+                config.swap.enable(&mut region, 0)?;
+                for (i, cell) in node.iter().chain(sibling).chain([&bit]).enumerate() {
+                    cell.copy_advice(|| "node", &mut region, config.advice[i], 0)?;
+                }
+                let value = |cells: &[AssignedNative<F>]| {
+                    Value::<Vec<F>>::from_iter(cells.iter().map(|c| c.value().copied()))
+                };
+                let input = value(node).zip(value(sibling)).zip(bit.value()).map(|((n, s), b)| {
+                    let (l, r) = if *b == F::ONE { (s, n) } else { (n, s) };
+                    [l, r, vec![F::ZERO; WIDTH - 8]].concat()
+                });
+                for i in 0..WIDTH {
+                    let v = input.as_ref().map(|v| v[i]);
+                    region.assign_advice(|| "input", config.advice[i], 1, || v)?;
+                }
+                let output = self.assign_permutation(&mut region, 1, input)?;
+                Ok(core::array::from_fn(|i| output[i].clone()))
+            },
+        )
+    }
+
+    /// `acc + Σ e_j f_j` over the `terms` `(e_j, f_j)`, where `zero` is a cell
+    /// constrained to zero.
+    pub fn inner_product(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        zero: &AssignedNative<F>,
+        acc: &AssignedExt<F>,
+        terms: &[(AssignedExt<F>, AssignedNative<F>)],
+    ) -> Result<AssignedExt<F>, Error> {
+        let config = &self.config;
+        layouter.assign_region(
+            || "inner product",
+            |mut region| {
+                let mut acc = acc.clone();
+                for (k, i) in [0, 1].iter().enumerate() {
+                    acc.0[k].copy_advice(|| "acc", &mut region, config.advice[*i], 0)?;
+                }
+                for (row, chunk) in terms.chunks(INNER_PRODUCT_TERMS).enumerate() {
+                    config.inner_product.enable(&mut region, row)?;
+                    for j in 0..INNER_PRODUCT_TERMS {
+                        let cols = [2, 3].map(|i| config.advice[i + 3 * j]);
+                        // A padding term is `(0, 0)`, of `f` constrained to zero.
+                        let f = match chunk.get(j) {
+                            Some((e, f)) => {
+                                for (e_i, col) in e.0.iter().zip(cols) {
+                                    e_i.copy_advice(|| "e", &mut region, col, row)?;
+                                }
+                                f
+                            }
+                            None => {
+                                for col in cols {
+                                    region.assign_advice(
+                                        || "e",
+                                        col,
+                                        row,
+                                        || Value::known(F::ZERO),
+                                    )?;
+                                }
+                                zero
+                            }
+                        };
+                        f.copy_advice(|| "f", &mut region, config.advice[4 + 3 * j], row)?;
+                    }
+                    let next = (0..2).map(|i| {
+                        let terms = chunk.iter().map(|(e, f)| e.0[i].value().copied() * f.value());
+                        let v = terms.fold(acc.0[i].value().copied(), |a, t| a + t);
+                        region.assign_advice(|| "acc", config.advice[i], row + 1, || v)
+                    });
+                    acc = AssignedExt(
+                        next.map(|c| c.map(AssignedNative::from_cell))
+                            .collect::<Result<Vec<_>, Error>>()?,
+                    );
+                }
+                Ok(acc)
+            },
+        )
     }
 
     /// The permutation of `input`, in a region of 2 rows.
@@ -220,34 +391,14 @@ impl PoseidonGoldilocksChip {
         layouter: &mut impl Layouter<F>,
         input: &[AssignedNative<F>; WIDTH],
     ) -> Result<[AssignedNative<F>; WIDTH], Error> {
-        let config = &self.config;
-        let values = Value::from_iter(input.iter().map(|cell| cell.value().copied()));
-        let values = values.map(|input: Vec<F>| {
-            let mut cells = input.clone();
-            run(&input, |x| {
-                cells.push(x);
-                x
-            });
-            cells
-        });
         layouter.assign_region(
             || "Poseidon permutation",
             |mut region| {
-                config.selector.enable(&mut region, 0)?;
                 for (i, cell) in input.iter().enumerate() {
-                    cell.copy_advice(|| "input", &mut region, config.advice[i], 0)?;
+                    cell.copy_advice(|| "input", &mut region, self.config.advice[i], 0)?;
                 }
-                let mut output = vec![];
-                for i in WIDTH..NB_CELLS {
-                    let (row, col) = position(i);
-                    let value = values.as_ref().map(|v| v[i]);
-                    let cell =
-                        region.assign_advice(|| "cell", config.advice[col], row, || value)?;
-                    if i >= NB_CELLS - WIDTH {
-                        output.push(AssignedNative::from_cell(cell));
-                    }
-                }
-                Ok(output.try_into().unwrap())
+                let values = Value::from_iter(input.iter().map(|cell| cell.value().copied()));
+                self.assign_permutation(&mut region, 0, values)
             },
         )
     }
