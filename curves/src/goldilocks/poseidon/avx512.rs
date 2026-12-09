@@ -2,15 +2,19 @@
 //! holds an element of the 8 states, one per 64-bit lane. Elements are kept in
 //! `[0, 2^64)`, not necessarily reduced.
 
-use core::arch::x86_64::*;
+use core::{
+    arch::x86_64::*,
+    ops::{Add, Mul, Neg, Sub},
+};
 
 use super::{
-    F, HALF_FULL_ROUNDS, MDS_CIRC, MDS_DIAG_0, PARTIAL_ROUNDS, WIDTH,
+    F, HALF_FULL_ROUNDS, Lane, MDS_CIRC, MDS_DIAG_0, PARTIAL_ROUNDS, WIDTH,
     constants::{
         FAST_PARTIAL_FIRST_ROUND_CONSTANT, FAST_PARTIAL_ROUND_CONSTANTS,
         FAST_PARTIAL_ROUND_INITIAL_MATRIX, FAST_PARTIAL_ROUND_VS, FAST_PARTIAL_ROUND_W_HATS,
         ROUND_CONSTANTS,
     },
+    mds_multiply_freq,
 };
 use crate::goldilocks::EPSILON;
 
@@ -56,12 +60,31 @@ fn reduce128(lo: V, hi: V) -> V {
 #[inline]
 #[target_feature(enable = "avx512f")]
 fn mul128(a: V, b: V) -> (V, V) {
-    let low = splat(EPSILON);
     let (a_hi, b_hi) = (_mm512_srli_epi64::<32>(a), _mm512_srli_epi64::<32>(b));
-    let ll = _mm512_mul_epu32(a, b);
     let lh = _mm512_mul_epu32(a, b_hi);
-    let hl = _mm512_mul_epu32(a_hi, b);
-    let hh = _mm512_mul_epu32(a_hi, b_hi);
+    combine(
+        _mm512_mul_epu32(a, b),
+        lh,
+        _mm512_mul_epu32(a_hi, b),
+        _mm512_mul_epu32(a_hi, b_hi),
+    )
+}
+
+/// `a^2`, over 128 bits.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn square128(a: V) -> (V, V) {
+    let a_hi = _mm512_srli_epi64::<32>(a);
+    let lh = _mm512_mul_epu32(a, a_hi);
+    combine(_mm512_mul_epu32(a, a), lh, lh, _mm512_mul_epu32(a_hi, a_hi))
+}
+
+/// `ll + 2^32 (lh + hl) + 2^64 hh`, over 128 bits, from the products of the
+/// 32-bit halves of two factors.
+#[inline]
+#[target_feature(enable = "avx512f")]
+fn combine(ll: V, lh: V, hl: V, hh: V) -> (V, V) {
+    let low = splat(EPSILON);
     let t = _mm512_add_epi64(hl, _mm512_srli_epi64::<32>(ll));
     let t2 = _mm512_add_epi64(lh, _mm512_and_si512(t, low));
     let lo = _mm512_or_si512(_mm512_slli_epi64::<32>(t2), _mm512_and_si512(ll, low));
@@ -122,30 +145,79 @@ fn dot(terms: impl Iterator<Item = (V, V)>) -> V {
 #[inline]
 #[target_feature(enable = "avx512f")]
 fn sbox(x: V) -> V {
-    let x2 = mul(x, x);
-    mul(mul(x2, x), mul(x2, x2))
+    let square = |x: V| {
+        let (lo, hi) = square128(x);
+        reduce128(lo, hi)
+    };
+    let x2 = square(x);
+    mul(mul(x2, x), square(x2))
 }
 
+/// A vector as a [`Lane`] of the 4-point FFTs of the MDS matrix.
+#[derive(Clone, Copy)]
+struct W(V);
+
+impl Add for W {
+    type Output = W;
+    #[inline(always)]
+    fn add(self, other: W) -> W {
+        // SAFETY: only inlined in functions enabling AVX-512.
+        W(unsafe { _mm512_add_epi64(self.0, other.0) })
+    }
+}
+
+impl Sub for W {
+    type Output = W;
+    #[inline(always)]
+    fn sub(self, other: W) -> W {
+        // SAFETY: only inlined in functions enabling AVX-512.
+        W(unsafe { _mm512_sub_epi64(self.0, other.0) })
+    }
+}
+
+impl Neg for W {
+    type Output = W;
+    #[inline(always)]
+    fn neg(self) -> W {
+        // SAFETY: only inlined in functions enabling AVX-512.
+        W(unsafe { _mm512_setzero_si512() }) - self
+    }
+}
+
+/// The product by a small constant, as shifts and additions.
+impl Mul<i64> for W {
+    type Output = W;
+    #[inline(always)]
+    fn mul(self, c: i64) -> W {
+        let m = c.unsigned_abs();
+        // SAFETY: only inlined in functions enabling AVX-512.
+        let shifted =
+            |bit: u64| W(unsafe { _mm512_sllv_epi64(self.0, _mm512_set1_epi64(bit as i64)) });
+        let terms = (0..64).filter(|bit| (m >> bit) & 1 == 1).map(shifted);
+        let product = terms.fold(W(unsafe { _mm512_setzero_si512() }), |acc, t| acc + t);
+        if c < 0 { -product } else { product }
+    }
+}
+
+impl Lane for W {}
+
 /// The product of the MDS matrix and `state`, on the low and high halves of
-/// the elements, whose sums fit in 64 bits.
+/// the elements in the frequency domain, whose results fit in 64 bits.
 #[inline]
 #[target_feature(enable = "avx512f")]
 fn mds_layer(state: &mut [V; WIDTH]) {
     let eps = splat(EPSILON);
-    let mut low = [_mm512_setzero_si512(); WIDTH];
-    let mut high = [_mm512_setzero_si512(); WIDTH];
+    let mut low = [W(_mm512_setzero_si512()); WIDTH];
+    let mut high = low;
     for i in 0..WIDTH {
-        low[i] = _mm512_and_si512(state[i], eps);
-        high[i] = _mm512_srli_epi64::<32>(state[i]);
+        low[i] = W(_mm512_and_si512(state[i], eps));
+        high[i] = W(_mm512_srli_epi64::<32>(state[i]));
     }
+    let (diag_lo, diag_hi) = (low[0] * MDS_DIAG_0 as i64, high[0] * MDS_DIAG_0 as i64);
+    let (mut low, mut high) = (mds_multiply_freq(low), mds_multiply_freq(high));
+    (low[0], high[0]) = (low[0] + diag_lo, high[0] + diag_hi);
     for r in 0..WIDTH {
-        let (mut sum_lo, mut sum_hi) = (_mm512_setzero_si512(), _mm512_setzero_si512());
-        for i in 0..WIDTH {
-            let c =
-                MDS_CIRC[(i + WIDTH - r) % WIDTH] + if r == 0 && i == 0 { MDS_DIAG_0 } else { 0 };
-            sum_lo = _mm512_add_epi64(sum_lo, _mm512_mul_epu32(low[i], splat(c)));
-            sum_hi = _mm512_add_epi64(sum_hi, _mm512_mul_epu32(high[i], splat(c)));
-        }
+        let (sum_lo, sum_hi) = (low[r].0, high[r].0);
         // `sum_lo + 2^32 sum_hi`, below `2^96`, then reduced.
         let lo = _mm512_add_epi64(sum_lo, _mm512_slli_epi64::<32>(sum_hi));
         let carry = _mm512_cmplt_epu64_mask(lo, sum_lo);

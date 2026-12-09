@@ -29,6 +29,8 @@
 mod avx512;
 mod constants;
 
+use core::ops::{Add, Mul, Neg, Sub};
+
 use constants::{
     FAST_PARTIAL_FIRST_ROUND_CONSTANT, FAST_PARTIAL_ROUND_CONSTANTS,
     FAST_PARTIAL_ROUND_INITIAL_MATRIX, FAST_PARTIAL_ROUND_VS, FAST_PARTIAL_ROUND_W_HATS,
@@ -74,8 +76,8 @@ pub fn sbox(x: F) -> F {
 /// overflow, and the result is reduced once.
 #[inline(always)]
 fn mds_layer(state: &[F; WIDTH]) -> [F; WIDTH] {
-    let low = mds_multiply_freq(state.map(|x| x.0 as u32 as u64));
-    let high = mds_multiply_freq(state.map(|x| x.0 >> 32));
+    let low = mds_multiply_freq(state.map(|x| x.0 as u32 as i64)).map(|x| x as u64);
+    let high = mds_multiply_freq(state.map(|x| (x.0 >> 32) as i64)).map(|x| x as u64);
     let mut result: [F; WIDTH] = core::array::from_fn(|r| {
         let s = low[r] as u128 + ((high[r] as u128) << 32);
         F::reduce96(s as u64, (s >> 64) as u32)
@@ -161,7 +163,7 @@ pub fn permutations(states: &mut [[F; WIDTH]]) {
 /// `2^32`, through 4-point FFTs (Plonky2, adapted from Winterfell's
 /// `mds_f64_12x12.rs`). The output is not reduced.
 #[inline(always)]
-const fn mds_multiply_freq(state: [u64; 12]) -> [u64; 12] {
+fn mds_multiply_freq<T: Lane>(state: [T; 12]) -> [T; 12] {
     const BLOCK_ONE: [i64; 3] = [16, 32, 16];
     const BLOCK_TWO: [(i64, i64); 3] = [(2, -1), (-4, 1), (16, 1)];
     const BLOCK_THREE: [i64; 3] = [-1, -8, 2];
@@ -179,7 +181,7 @@ const fn mds_multiply_freq(state: [u64; 12]) -> [u64; 12] {
 }
 
 #[inline(always)]
-const fn block1(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
+fn block1<T: Lane>(x: [T; 3], y: [i64; 3]) -> [T; 3] {
     let [x0, x1, x2] = x;
     let [y0, y1, y2] = y;
     [
@@ -191,7 +193,7 @@ const fn block1(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
 
 /// Products of complex numbers, with Karatsuba.
 #[inline(always)]
-const fn block2(x: [(i64, i64); 3], y: [(i64, i64); 3]) -> [(i64, i64); 3] {
+fn block2<T: Lane>(x: [(T, T); 3], y: [(i64, i64); 3]) -> [(T, T); 3] {
     let [(x0r, x0i), (x1r, x1i), (x2r, x2i)] = x;
     let [(y0r, y0i), (y1r, y1i), (y2r, y2i)] = y;
     let (x0s, x1s, x2s) = (x0r + x0i, x1r + x1i, x2r + x2i);
@@ -222,7 +224,7 @@ const fn block2(x: [(i64, i64); 3], y: [(i64, i64); 3]) -> [(i64, i64); 3] {
 }
 
 #[inline(always)]
-const fn block3(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
+fn block3<T: Lane>(x: [T; 3], y: [i64; 3]) -> [T; 3] {
     let [x0, x1, x2] = x;
     let [y0, y1, y2] = y;
     [
@@ -234,23 +236,26 @@ const fn block3(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
 
 /// Real 4-point FFT over integers.
 #[inline(always)]
-const fn fft4_real(x: [u64; 4]) -> (i64, (i64, i64), i64) {
-    let (z0, z2) = (x[0] as i64 + x[2] as i64, x[0] as i64 - x[2] as i64);
-    let (z1, z3) = (x[1] as i64 + x[3] as i64, x[1] as i64 - x[3] as i64);
+fn fft4_real<T: Lane>(x: [T; 4]) -> (T, (T, T), T) {
+    let (z0, z2) = (x[0] + x[2], x[0] - x[2]);
+    let (z1, z3) = (x[1] + x[3], x[1] - x[3]);
     (z0 + z1, (z2, -z3), z0 - z1)
 }
 
 /// Real 4-point inverse FFT over integers, without the division by 4.
 #[inline(always)]
-const fn ifft4_real_unreduced(y: (i64, (i64, i64), i64)) -> [u64; 4] {
+fn ifft4_real_unreduced<T: Lane>(y: (T, (T, T), T)) -> [T; 4] {
     let (z0, z1, z2, z3) = (y.0 + y.2, y.0 - y.2, y.1.0, -y.1.1);
-    [
-        (z0 + z2) as u64,
-        (z1 + z3) as u64,
-        (z0 - z2) as u64,
-        (z1 - z3) as u64,
-    ]
+    [z0 + z2, z1 + z3, z0 - z2, z1 - z3]
 }
+
+/// Integers, or vectors of them, in the 4-point FFTs of the MDS matrix.
+trait Lane:
+    Copy + Add<Output = Self> + Sub<Output = Self> + Neg<Output = Self> + Mul<i64, Output = Self>
+{
+}
+
+impl Lane for i64 {}
 
 #[cfg(test)]
 mod tests {
