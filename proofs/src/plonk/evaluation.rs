@@ -37,10 +37,6 @@ pub enum ValueSource {
     Theta(),
     /// trash challenge
     TrashChallenge(),
-    /// y
-    Y(),
-    /// Previous value
-    PreviousValue(),
 }
 
 impl Default for ValueSource {
@@ -161,8 +157,8 @@ pub struct FlatOp {
 }
 
 /// Number of named global slots in the values buffer
-/// (beta, theta, trash_challenge, y, previous_value).
-const NUM_CHALLENGE_SLOTS: usize = 5;
+/// (beta, theta, trash_challenge).
+const NUM_CHALLENGE_SLOTS: usize = 3;
 
 /// Tag values for [`ColumnRead::col_type`].
 const COL_TYPE_FIXED: u8 = 0;
@@ -189,7 +185,7 @@ pub struct ColumnRead {
 /// The values buffer layout (with `S = NUM_CHALLENGE_SLOTS`):
 /// ```text
 /// [0 .. C)                   constants (static)
-/// [C .. C+S)                 beta, theta, trash_challenge, y, previous_value
+/// [C .. C+S)                 beta, theta, trash_challenge
 /// [C+S .. C+S+R)             column read results (loaded per element)
 /// [C+S+R .. C+S+R+I)         intermediates (computed per element)
 /// ```
@@ -209,16 +205,10 @@ pub struct FlatGraphEvaluator<F> {
     pub beta_idx: u32,
     pub theta_idx: u32,
     pub trash_challenge_idx: u32,
-    pub y_idx: u32,
-    pub previous_value_idx: u32,
     /// Index of the final result.
     pub result_idx: u32,
-    /// Per operation, whether its result, and then its operands `a`, `b`
-    /// and `c`, are in the extension: they depend on the challenges or on
-    /// the previous value.
-    pub op_ext: Vec<[bool; 4]>,
-    /// Whether the final result is in the extension.
-    pub result_ext: bool,
+    /// Slots of the outputs of the graph, if any.
+    pub outputs: Vec<u32>,
 }
 
 impl<F: PrimeField> GraphEvaluator<F> {
@@ -229,8 +219,6 @@ impl<F: PrimeField> GraphEvaluator<F> {
         let beta_idx = challenge_offset as u32;
         let theta_idx = (challenge_offset + 1) as u32;
         let trash_challenge_idx = (challenge_offset + 2) as u32;
-        let y_idx = (challenge_offset + 3) as u32;
-        let previous_value_idx = (challenge_offset + 4) as u32;
 
         let column_read_offset = challenge_offset + NUM_CHALLENGE_SLOTS;
 
@@ -334,8 +322,6 @@ impl<F: PrimeField> GraphEvaluator<F> {
                 ValueSource::Beta() => beta_idx,
                 ValueSource::Theta() => theta_idx,
                 ValueSource::TrashChallenge() => trash_challenge_idx,
-                ValueSource::Y() => y_idx,
-                ValueSource::PreviousValue() => previous_value_idx,
                 ValueSource::Fixed(..) | ValueSource::Advice(..) | ValueSource::Instance(..) => {
                     column_read_map.iter().find(|(v, _)| *v == *vs).unwrap().1
                 }
@@ -436,21 +422,6 @@ impl<F: PrimeField> GraphEvaluator<F> {
 
         let values_len = intermediates_offset + self.num_intermediates;
         let result_idx = ops.last().map_or(0, |op| op.dst);
-        let mut is_ext = vec![false; values_len];
-        (challenge_offset..column_read_offset).for_each(|i| is_ext[i] = true);
-        let op_ext = (ops.iter())
-            .map(|op| {
-                let [a, b, c] = [op.a, op.b, op.c].map(|i| is_ext[i as usize]);
-                let ext = match op.kind {
-                    FlatOpKind::Add | FlatOpKind::Sub | FlatOpKind::Mul => a || b,
-                    FlatOpKind::Square | FlatOpKind::Double | FlatOpKind::Negate => a,
-                    FlatOpKind::MulAdd => a || b || c,
-                };
-                is_ext[op.dst as usize] = ext;
-                [ext, a, b, c]
-            })
-            .collect();
-        let result_ext = is_ext[result_idx as usize];
 
         FlatGraphEvaluator {
             constants: self.constants.clone(),
@@ -461,16 +432,123 @@ impl<F: PrimeField> GraphEvaluator<F> {
             beta_idx,
             theta_idx,
             trash_challenge_idx,
-            y_idx,
-            previous_value_idx,
             result_idx,
-            op_ext,
-            result_ext,
+            outputs: vec![],
         }
     }
 }
 
 impl<F: PrimeField> FlatGraphEvaluator<F> {
+    /// This evaluator with outputs the values in slots `outputs` (before
+    /// compaction), and its intermediate values in as few slots as possible, a
+    /// slot being reused once its value is not read anymore.
+    pub fn compact(mut self, outputs: &[u32]) -> Self {
+        let offset = (self.constants.len() + NUM_CHALLENGE_SLOTS + self.column_reads.len()) as u32;
+        let mut last_use = vec![0; self.values_len];
+        for (i, op) in self.ops.iter().enumerate() {
+            [op.a, op.b, op.c, op.dst].iter().for_each(|&j| last_use[j as usize] = i);
+        }
+        outputs.iter().for_each(|&j| last_use[j as usize] = usize::MAX);
+        let (mut slot, mut free, mut len) = (vec![u32::MAX; self.values_len], vec![], offset);
+        for (i, op) in self.ops.iter_mut().enumerate() {
+            for j in [&mut op.a, &mut op.b, &mut op.c] {
+                if *j >= offset {
+                    let old = *j as usize;
+                    *j = slot[old];
+                    if last_use[old] == i {
+                        free.push(slot[old]);
+                        last_use[old] = usize::MAX - 1;
+                    }
+                }
+            }
+            let d = op.dst as usize;
+            if slot[d] == u32::MAX {
+                slot[d] = free.pop().unwrap_or_else(|| {
+                    len += 1;
+                    len - 1
+                });
+            }
+            op.dst = slot[d];
+        }
+        self.outputs = (outputs.iter())
+            .map(|&j| if j < offset { j } else { slot[j as usize] })
+            .collect();
+        self.values_len = len as usize;
+        self
+    }
+
+    /// [`Self::evaluate_chunk`] with AVX-512, on 8 points at once.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be `Goldilocks`.
+    #[cfg(all(target_arch = "x86_64", feature = "dev-curves"))]
+    #[target_feature(enable = "avx512f")]
+    #[allow(unsafe_code)]
+    unsafe fn evaluate_chunk_x8<E: ExtensionField<F>, Repr: PolynomialRepresentation>(
+        &self,
+        y_powers: &[E],
+        output: &mut [E],
+        start: usize,
+        columns: [&[Polynomial<F, Repr>]; 3],
+        rot_strides: &[usize],
+        mask: usize,
+    ) {
+        use core::arch::x86_64::*;
+
+        use midnight_curves::goldilocks::avx512::{self as avx, V};
+        // SAFETY: `F` is `Goldilocks`, a `u64`.
+        let to_u64 = |x: &F| unsafe { core::mem::transmute_copy::<F, u64>(x) };
+        let m = self.outputs.len();
+        let weights: Vec<Vec<V>> = (0..E::DEGREE)
+            .map(|j| (0..m).map(|k| avx::splat(to_u64(&y_powers[m - 1 - k].coord(j)))).collect())
+            .collect();
+        let mut base = vec![_mm512_setzero_si512(); self.values_len];
+        for (v, c) in base.iter_mut().zip(&self.constants) {
+            *v = avx::splat(to_u64(c));
+        }
+        for pos in (0..output.len()).step_by(8) {
+            for cr in &self.column_reads {
+                let col = &columns[cr.col_type as usize][cr.col_idx as usize].values;
+                let r = (start + pos).wrapping_add(rot_strides[cr.rot_idx as usize]) & mask;
+                let ptr = if r + 8 <= col.len() {
+                    col[r..].as_ptr()
+                } else {
+                    &std::array::from_fn::<F, 8, _>(|b| col[(r + b) & mask]) as *const F
+                };
+                // SAFETY: `ptr` points to 8 elements.
+                base[cr.dst as usize] = unsafe { _mm512_loadu_si512(ptr.cast()) };
+            }
+            for op in &self.ops {
+                let (a, b, c) = (
+                    base[op.a as usize],
+                    base[op.b as usize],
+                    base[op.c as usize],
+                );
+                base[op.dst as usize] = match op.kind {
+                    FlatOpKind::Add => avx::add(a, b),
+                    FlatOpKind::Sub => avx::sub(a, b),
+                    FlatOpKind::Mul => avx::mul(a, b),
+                    FlatOpKind::Square => avx::square(a),
+                    FlatOpKind::Double => avx::add(a, a),
+                    FlatOpKind::Negate => avx::sub(_mm512_setzero_si512(), a),
+                    FlatOpKind::MulAdd => avx::mul_add(a, b, c),
+                };
+            }
+            let mut coords = vec![[F::ZERO; 8]; E::DEGREE];
+            for (j, w) in weights.iter().enumerate() {
+                let sum =
+                    avx::dot(self.outputs.iter().zip(w).map(|(&k, w)| (base[k as usize], *w)));
+                // SAFETY: `coords[j]` holds 8 elements.
+                unsafe { _mm512_storeu_si512(coords[j].as_mut_ptr().cast(), sum) };
+            }
+            for (b, out) in output[pos..].iter_mut().take(8).enumerate() {
+                let point: Vec<F> = coords.iter().map(|c| c[b]).collect();
+                *out = *out * y_powers[m] + E::from_coords(&point);
+            }
+        }
+    }
+
     /// Resolve a `ValueSource::Intermediate` handle to a flat buffer index.
     /// Used to read specific outputs (e.g., lookup's sum_partial_products)
     /// from the values buffer after evaluation.
@@ -491,7 +569,6 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
         beta: &E,
         theta: &E,
         trash_challenge: &E,
-        y: &E,
     ) -> Vec<E> {
         let mut values = vec![E::ZERO; self.values_len];
         for (value, constant) in values.iter_mut().zip(self.constants.iter()) {
@@ -500,7 +577,6 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
         values[self.beta_idx as usize] = *beta;
         values[self.theta_idx as usize] = *theta;
         values[self.trash_challenge_idx as usize] = *trash_challenge;
-        values[self.y_idx as usize] = *y;
         values
     }
 
@@ -515,10 +591,7 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
         advice: &[Polynomial<F, B>],
         instance: &[Polynomial<F, B>],
         rotations: &[usize],
-        previous_value: &E,
     ) -> E {
-        values[self.previous_value_idx as usize] = *previous_value;
-
         // Step 1: Load column values into the buffer.
         for cr in &self.column_reads {
             values[cr.dst as usize] = E::from(match cr.col_type {
@@ -550,24 +623,18 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
 }
 
 impl<F: PrimeField> FlatGraphEvaluator<F> {
-    /// Evaluate the graph over a chunk of domain elements with compile-time
-    /// batch size `BATCH`. Processes BATCH elements per graph traversal,
-    /// amortizing op dispatch. LLVM fully unrolls the inner `for b in 0..BATCH`
-    /// loops into straight-line code.
-    ///
-    /// `template_buf` is a pre-filled values buffer (constants + challenges).
-    /// `output[i]` is both input (previous_value) and output (result).
+    /// Sets `output[i]` to `output[i] y^m + Σ_k p_k y^(m - 1 - k)` for the
+    /// point of index `start + i`, where `p_0, ..., p_(m-1)` are the outputs of
+    /// the graph there, given `y_powers = [1, y, ..., y^m]`. The points are
+    /// evaluated `BATCH` at a time.
     #[allow(clippy::too_many_arguments)]
-    // The `for b in 0..BATCH` loops below index BATCH parallel buffers; rewriting
-    // them as iterators would obscure the const-generic unroll. `b` is the index.
-    #[allow(clippy::needless_range_loop)]
     pub fn evaluate_chunk<
         const BATCH: usize,
         E: ExtensionField<F>,
         Repr: PolynomialRepresentation,
     >(
         &self,
-        template_buf: &[E],
+        y_powers: &[E],
         output: &mut [E],
         start: usize,
         fixed: &[Polynomial<F, Repr>],
@@ -576,143 +643,60 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
         log_scale: u32,
         log_n: u32,
     ) {
-        let chunk_len = output.len();
-        let pv_i = self.previous_value_idx as usize;
-        let result_i = self.result_idx as usize;
         let mask = (1usize << log_n) - 1;
-        let num_rots = self.rotations.len();
-
-        // Pre-compute rotation strides for incremental index calculation.
-        let rot_strides: Vec<usize> = self
-            .rotations
-            .iter()
+        let rot_strides: Vec<usize> = (self.rotations.iter())
             .map(|&rot| ((rot as isize) << log_scale) as usize)
             .collect();
+        let mut columns = [&[][..]; 3];
+        columns[COL_TYPE_FIXED as usize] = fixed;
+        columns[COL_TYPE_ADVICE as usize] = advice;
+        columns[COL_TYPE_INSTANCE as usize] = instance;
 
-        // BATCH values buffers, reused across batches, in the extension and in
-        // the base field: an operation is evaluated in the base field when its
-        // operands are.
-        let mut bufs: [Vec<E>; BATCH] = std::array::from_fn(|_| template_buf.to_vec());
-        let mut base: [Vec<F>; BATCH] = std::array::from_fn(|_| {
-            let mut buf = vec![F::ZERO; self.values_len];
-            buf[..self.constants.len()].copy_from_slice(&self.constants);
-            buf
-        });
-        let mut all_rots: [Vec<usize>; BATCH] = std::array::from_fn(|_| vec![0usize; num_rots]);
-
-        let mut pos = 0;
-
-        // Main loop: full batches of BATCH elements.
-        while pos + BATCH <= chunk_len {
-            // Load column values for BATCH elements.
-            for b in 0..BATCH {
-                let idx = start + pos + b;
-                for (ri, stride) in rot_strides.iter().enumerate() {
-                    all_rots[b][ri] = idx.wrapping_add(*stride) & mask;
-                }
-                bufs[b][pv_i] = output[pos + b];
-                for cr in &self.column_reads {
-                    let rot = all_rots[b][cr.rot_idx as usize];
-                    base[b][cr.dst as usize] = match cr.col_type {
-                        COL_TYPE_FIXED => fixed[cr.col_idx as usize][rot],
-                        COL_TYPE_ADVICE => advice[cr.col_idx as usize][rot],
-                        COL_TYPE_INSTANCE => instance[cr.col_idx as usize][rot],
-                        _ => unreachable!(),
-                    };
-                }
-            }
-
-            // Execute ops — one dispatch, BATCH unrolled field operations.
-            for (op, ext) in self.ops.iter().zip(&self.op_ext) {
-                let d = op.dst as usize;
-                let a = op.a as usize;
-                let bi = op.b as usize;
-                let c = op.c as usize;
-                if ext[0] {
-                    for b in 0..BATCH {
-                        let get = |i: usize, ext: bool| match ext {
-                            true => bufs[b][i],
-                            false => E::from(base[b][i]),
-                        };
-                        let (x, y, z) = (get(a, ext[1]), get(bi, ext[2]), get(c, ext[3]));
-                        bufs[b][d] = match op.kind {
-                            FlatOpKind::Add => x + y,
-                            FlatOpKind::Sub => x - y,
-                            FlatOpKind::Mul => x * y,
-                            FlatOpKind::Square => x.square(),
-                            FlatOpKind::Double => x.double(),
-                            FlatOpKind::Negate => -x,
-                            FlatOpKind::MulAdd => x * y + z,
-                        };
-                    }
-                    continue;
-                }
-                match op.kind {
-                    FlatOpKind::Add => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a] + base[b][bi];
-                        }
-                    }
-                    FlatOpKind::Sub => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a] - base[b][bi];
-                        }
-                    }
-                    FlatOpKind::Mul => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a] * base[b][bi];
-                        }
-                    }
-                    FlatOpKind::Square => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a].square();
-                        }
-                    }
-                    FlatOpKind::Double => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a].double();
-                        }
-                    }
-                    FlatOpKind::Negate => {
-                        for b in 0..BATCH {
-                            base[b][d] = -base[b][a];
-                        }
-                    }
-                    FlatOpKind::MulAdd => {
-                        for b in 0..BATCH {
-                            base[b][d] = base[b][a] * base[b][bi] + base[b][c];
-                        }
-                    }
-                }
-            }
-
-            for b in 0..BATCH {
-                output[pos + b] = match self.result_ext {
-                    true => bufs[b][result_i],
-                    false => E::from(base[b][result_i]),
-                };
-            }
-            pos += BATCH;
+        #[cfg(all(target_arch = "x86_64", feature = "dev-curves"))]
+        #[allow(unsafe_code)]
+        if std::any::TypeId::of::<F>()
+            == std::any::TypeId::of::<midnight_curves::goldilocks::Goldilocks>()
+            && std::is_x86_feature_detected!("avx512f")
+        {
+            // SAFETY: `F` is `Goldilocks` and AVX-512 is available.
+            return unsafe {
+                self.evaluate_chunk_x8(y_powers, output, start, columns, &rot_strides, mask)
+            };
         }
 
-        // Tail: remaining elements (< BATCH), processed one at a time.
-        if pos < chunk_len {
-            let mut buf = bufs.into_iter().next().unwrap();
-            let mut rot_indices = all_rots.into_iter().next().unwrap();
-            while pos < chunk_len {
-                let idx = start + pos;
-                for (ri, stride) in rot_strides.iter().enumerate() {
-                    rot_indices[ri] = idx.wrapping_add(*stride) & mask;
-                }
-                output[pos] = self.evaluate::<E, Repr>(
-                    &mut buf,
-                    fixed,
-                    advice,
-                    instance,
-                    &rot_indices,
-                    &output[pos],
+        let m = self.outputs.len();
+        let mut base = vec![[F::ZERO; BATCH]; self.values_len];
+        for (v, c) in base.iter_mut().zip(&self.constants) {
+            *v = [*c; BATCH];
+        }
+        for pos in (0..output.len()).step_by(BATCH) {
+            for cr in &self.column_reads {
+                let col = &columns[cr.col_type as usize][cr.col_idx as usize];
+                let r = (start + pos).wrapping_add(rot_strides[cr.rot_idx as usize]);
+                base[cr.dst as usize] = std::array::from_fn(|b| col[(r + b) & mask]);
+            }
+            for op in &self.ops {
+                let (a, b, c) = (
+                    base[op.a as usize],
+                    base[op.b as usize],
+                    base[op.c as usize],
                 );
-                pos += 1;
+                let d = &mut base[op.dst as usize];
+                match op.kind {
+                    FlatOpKind::Add => (0..BATCH).for_each(|i| d[i] = a[i] + b[i]),
+                    FlatOpKind::Sub => (0..BATCH).for_each(|i| d[i] = a[i] - b[i]),
+                    FlatOpKind::Mul => (0..BATCH).for_each(|i| d[i] = a[i] * b[i]),
+                    FlatOpKind::Square => (0..BATCH).for_each(|i| d[i] = a[i].square()),
+                    FlatOpKind::Double => (0..BATCH).for_each(|i| d[i] = a[i].double()),
+                    FlatOpKind::Negate => (0..BATCH).for_each(|i| d[i] = -a[i]),
+                    FlatOpKind::MulAdd => (0..BATCH).for_each(|i| d[i] = a[i] * b[i] + c[i]),
+                }
+            }
+            for (b, out) in output[pos..].iter_mut().take(BATCH).enumerate() {
+                let terms = self.outputs.iter().enumerate();
+                *out = terms.fold(*out * y_powers[m], |acc, (k, &j)| {
+                    acc + y_powers[m - 1 - k] * E::from(base[j as usize][b])
+                });
             }
         }
     }
@@ -730,11 +714,8 @@ impl<F: PrimeField> Evaluator<F> {
             beta_idx: 0,
             theta_idx: 0,
             trash_challenge_idx: 0,
-            y_idx: 0,
-            previous_value_idx: 0,
             result_idx: 0,
-            op_ext: Vec::new(),
-            result_ext: false,
+            outputs: Vec::new(),
         };
         let mut ev = Evaluator {
             custom_gates: GraphEvaluator::default(),
@@ -751,11 +732,6 @@ impl<F: PrimeField> Evaluator<F> {
             parts
                 .extend(gate.polynomials().iter().map(|poly| ev.custom_gates.add_expression(poly)));
         }
-        ev.custom_gates.add_calculation(Calculation::Horner(
-            ValueSource::PreviousValue(),
-            parts,
-            ValueSource::Y(),
-        ));
 
         // Lookups
         for lookup in cs.lookups.iter() {
@@ -861,7 +837,14 @@ impl<F: PrimeField> Evaluator<F> {
         }
 
         // Flatten all graphs for faster evaluation.
-        ev.custom_gates_flat = ev.custom_gates.flatten();
+        let flat = ev.custom_gates.flatten();
+        let outputs: Vec<u32> = (parts.iter())
+            .map(|p| match *p {
+                ValueSource::Constant(i) => i as u32,
+                _ => flat.resolve_idx(*p) as u32,
+            })
+            .collect();
+        ev.custom_gates_flat = flat.compact(&outputs);
         ev.lookups_flat = ev
             .lookups
             .iter()
@@ -876,13 +859,6 @@ impl<F: PrimeField> Evaluator<F> {
     ///
     /// Folds the proof's `(advice, instance, lookups, trashcans, permutation)`
     /// data into a `values` accumulator via the verifier challenge `y`.
-    ///
-    /// TODO: drop the `previous_value` plumbing — the parameter on
-    /// `FlatGraphEvaluator::evaluate` / `Calculation::evaluate`, the
-    /// `ValueSource::PreviousValue` variant, the `previous_value_idx` slot,
-    /// and the `Horner(PreviousValue, parts, Y)` start. With single-proof
-    /// processing, `previous_value` is always `F::ZERO` and the leading
-    /// `Add(prev, 0)` flat op is dead.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn evaluate_numerator<B: PolynomialRepresentation>(
         &self,
@@ -939,10 +915,12 @@ impl<F: PrimeField> Evaluator<F> {
         // BATCH elements and exposing independent Fq ops to the CPU's
         // out-of-order pipeline.
         let flat = &self.custom_gates_flat;
-        let template = flat.new_values_buffer(&beta, &theta, &trash_challenge, &y);
+        let y_powers: Vec<F::Ext> = std::iter::successors(Some(one), |p| Some(*p * y))
+            .take(flat.outputs.len() + 1)
+            .collect();
         parallelize(&mut values, |values, start| {
             flat.evaluate_chunk::<4, F::Ext, B>(
-                &template, values, start, fixed, advice, instance, log_scale, log_n,
+                &y_powers, values, start, fixed, advice, instance, log_scale, log_n,
             );
         });
 
@@ -1110,7 +1088,7 @@ impl<F: PrimeField> Evaluator<F> {
                 .map(|batch| {
                     batch
                         .iter()
-                        .map(|flat| flat.new_values_buffer(&beta, &theta, &trash_challenge, &y))
+                        .map(|flat| flat.new_values_buffer(&beta, &theta, &trash_challenge))
                         .collect()
                 })
                 .collect();
@@ -1118,7 +1096,7 @@ impl<F: PrimeField> Evaluator<F> {
             let mut trash_bufs: Vec<Vec<F::Ext>> = self
                 .trashcans_flat
                 .iter()
-                .map(|flat| flat.new_values_buffer(&beta, &theta, &trash_challenge, &y))
+                .map(|flat| flat.new_values_buffer(&beta, &theta, &trash_challenge))
                 .collect();
 
             let mut rot_indices = vec![
@@ -1161,7 +1139,6 @@ impl<F: PrimeField> Evaluator<F> {
                             advice,
                             instance,
                             &rot_indices,
-                            &F::Ext::ZERO,
                         );
 
                         let (spp_idx, prod_idx, tbl_idx, sel_idx) = output_batch[fi];
@@ -1204,7 +1181,6 @@ impl<F: PrimeField> Evaluator<F> {
                         advice,
                         instance,
                         &rot_indices,
-                        &F::Ext::ZERO,
                     );
 
                     let q = fixed[trash_selector_cols[n]][idx];
@@ -1418,7 +1394,6 @@ pub fn evaluate<F: Field, B: PolynomialRepresentation>(
 mod tests {
     use std::marker::PhantomData;
 
-    use ff::Field;
     use midnight_curves::Fq;
     use rand_chacha::ChaCha20Rng;
     use rand_core::SeedableRng;
@@ -1429,9 +1404,9 @@ mod tests {
         poly::{LagrangeCoeff, Polynomial, Rotation},
     };
 
-    fn rand_poly(rng: &mut ChaCha20Rng, n: usize) -> Polynomial<Fq, LagrangeCoeff> {
+    fn rand_poly<F: PrimeField>(rng: &mut ChaCha20Rng, n: usize) -> Polynomial<F, LagrangeCoeff> {
         Polynomial {
-            values: (0..n).map(|_| Fq::random(&mut *rng)).collect(),
+            values: (0..n).map(|_| F::random(&mut *rng)).collect(),
             _marker: PhantomData,
         }
     }
@@ -1440,20 +1415,18 @@ mod tests {
     // Horner and Store as well.
     /// Reference evaluator for `GraphEvaluator` without flattening.
     #[allow(clippy::too_many_arguments)]
-    fn ref_evaluate(
-        graph: &GraphEvaluator<Fq>,
-        fixed: &[Polynomial<Fq, LagrangeCoeff>],
-        advice: &[Polynomial<Fq, LagrangeCoeff>],
-        instance: &[Polynomial<Fq, LagrangeCoeff>],
+    fn ref_evaluate<F: PrimeField>(
+        graph: &GraphEvaluator<F>,
+        fixed: &[Polynomial<F, LagrangeCoeff>],
+        advice: &[Polynomial<F, LagrangeCoeff>],
+        instance: &[Polynomial<F, LagrangeCoeff>],
         rots: &[usize],
-        beta: Fq,
-        theta: Fq,
-        tc: Fq,
-        y: Fq,
-        prev: Fq,
-    ) -> Fq {
-        let mut im = vec![Fq::ZERO; graph.num_intermediates];
-        let r = |vs: &ValueSource, im: &[Fq]| match *vs {
+        beta: F,
+        theta: F,
+        tc: F,
+    ) -> F {
+        let mut im = vec![F::ZERO; graph.num_intermediates];
+        let r = |vs: &ValueSource, im: &[F]| match *vs {
             ValueSource::Constant(i) => graph.constants[i],
             ValueSource::Intermediate(i) => im[i],
             ValueSource::Fixed(c, k) => fixed[c][rots[k]],
@@ -1462,8 +1435,6 @@ mod tests {
             ValueSource::Beta() => beta,
             ValueSource::Theta() => theta,
             ValueSource::TrashChallenge() => tc,
-            ValueSource::Y() => y,
-            ValueSource::PreviousValue() => prev,
         };
         for ci in &graph.calculations {
             im[ci.target] = match &ci.calculation {
@@ -1487,9 +1458,10 @@ mod tests {
         *im.last().expect("non-empty graph")
     }
 
-    /// Assert `FlatGraphEvaluator::{evaluate, evaluate_chunk}` agrees with the
-    /// ref_evaluate for `graph` for several BATCH sizes.
-    fn check_graph(graph: &GraphEvaluator<Fq>, n: usize, seed: u64) {
+    /// Assert `FlatGraphEvaluator::evaluate` agrees with `ref_evaluate` for
+    /// `graph`, and so does `FlatGraphEvaluator::evaluate_chunk` with the last
+    /// value of `graph` as output, for several BATCH sizes, if `chunk`.
+    fn check_graph<F: PrimeField>(graph: &GraphEvaluator<F>, n: usize, seed: u64, chunk: bool) {
         let mut rng = ChaCha20Rng::seed_from_u64(seed);
 
         let log_n = n.trailing_zeros();
@@ -1500,17 +1472,16 @@ mod tests {
         let advice: Vec<_> = (0..3).map(|_| rand_poly(&mut rng, n)).collect();
         let instance: Vec<_> = (0..2).map(|_| rand_poly(&mut rng, n)).collect();
 
-        let prev: Vec<_> = (0..n).map(|_| Fq::random(&mut rng)).collect();
+        let prev: Vec<_> = (0..n).map(|_| F::random(&mut rng)).collect();
 
         let (beta, theta, tc, y) = (
-            Fq::random(&mut rng),
-            Fq::random(&mut rng),
-            Fq::random(&mut rng),
-            Fq::random(&mut rng),
+            F::random(&mut rng),
+            F::random(&mut rng),
+            F::random(&mut rng),
+            F::random(&mut rng),
         );
 
         let flat = graph.flatten();
-        let challenges = flat.new_values_buffer(&beta, &theta, &tc, &y);
         let rots = |idx: usize| -> Vec<usize> {
             graph
                 .rotations
@@ -1519,7 +1490,7 @@ mod tests {
                 .collect()
         };
 
-        let expected: Vec<Fq> = (0..n)
+        let expected: Vec<F> = (0..n)
             .map(|idx| {
                 ref_evaluate(
                     graph,
@@ -1530,33 +1501,30 @@ mod tests {
                     beta,
                     theta,
                     tc,
-                    y,
-                    prev[idx],
                 )
             })
             .collect();
 
         // Per-element `evaluate` check.
         // Checks negative (under 0) and positive (over n) wrap-around.
-        for idx in 0..n {
-            let mut buf = flat.new_values_buffer(&beta, &theta, &tc, &y);
-            let got = flat.evaluate::<Fq, LagrangeCoeff>(
-                &mut buf,
-                &fixed,
-                &advice,
-                &instance,
-                &rots(idx),
-                &prev[idx],
-            );
-            assert_eq!(expected[idx], got, "evaluate mismatch at idx={idx}");
+        for (idx, expected) in expected.iter().enumerate() {
+            let mut buf = flat.new_values_buffer(&beta, &theta, &tc);
+            let got =
+                flat.evaluate::<F, LagrangeCoeff>(&mut buf, &fixed, &advice, &instance, &rots(idx));
+            assert_eq!(*expected, got, "evaluate mismatch at idx={idx}");
+        }
+        if !chunk {
+            return;
         }
 
         // `evaluate_chunk` parity across BATCH sizes and partial windows.
+        let flat = flat.clone().compact(&[flat.result_idx]);
+        let expected: Vec<F> = prev.iter().zip(&expected).map(|(p, e)| *p * y + e).collect();
         macro_rules! check_chunk {
             ($B:literal, $start:expr, $len:expr) => {{
-                let mut out: Vec<Fq> = prev[$start..$start + $len].to_vec();
-                flat.evaluate_chunk::<$B, Fq, LagrangeCoeff>(
-                    &challenges,
+                let mut out: Vec<F> = prev[$start..$start + $len].to_vec();
+                flat.evaluate_chunk::<$B, F, LagrangeCoeff>(
+                    &[F::ONE, y],
                     &mut out,
                     $start,
                     &fixed,
@@ -1588,67 +1556,78 @@ mod tests {
     /// `FlatGraphEvaluator` must agree with the original `GraphEvaluator`,
     /// both for a hand-built graph that uses every [`Calculation`] variant
     /// and for a graph built via `add_expression`.
-    #[test]
-    fn flat_matches_graph() {
+    fn check_graphs<F: PrimeField>() {
         // Hand-built graph: every Calculation variant, all column types,
-        // negative/positive rotations, and every named challenge slot.
-        let mut g = GraphEvaluator::<Fq>::default();
-        let (rm1, r0, r1, r2) = (
-            g.add_rotation(&Rotation(-1)),
-            g.add_rotation(&Rotation(0)),
-            g.add_rotation(&Rotation(1)),
-            g.add_rotation(&Rotation(2)),
-        );
+        // negative/positive rotations, and every named challenge slot if
+        // `challenges`, or constants in their place.
+        let hand_built = |challenges: bool| {
+            let mut g = GraphEvaluator::<F>::default();
+            let [beta, theta, tc] = match challenges {
+                true => [
+                    ValueSource::Beta(),
+                    ValueSource::Theta(),
+                    ValueSource::TrashChallenge(),
+                ],
+                false => [1, 2, 3].map(|c| g.add_constant(&F::from(c + 5))),
+            };
+            let (rm1, r0, r1, r2) = (
+                g.add_rotation(&Rotation(-1)),
+                g.add_rotation(&Rotation(0)),
+                g.add_rotation(&Rotation(1)),
+                g.add_rotation(&Rotation(2)),
+            );
 
-        // Fixed, advice and instance value sources.
-        let f0 = g.add_calculation(Calculation::Store(ValueSource::Fixed(0, r0)));
-        let f1 = g.add_calculation(Calculation::Store(ValueSource::Fixed(1, rm1)));
-        let a0 = g.add_calculation(Calculation::Store(ValueSource::Advice(0, r1)));
-        let a1 = g.add_calculation(Calculation::Store(ValueSource::Advice(1, r2)));
-        let i0 = g.add_calculation(Calculation::Store(ValueSource::Instance(0, r0)));
+            // Fixed, advice and instance value sources.
+            let f0 = g.add_calculation(Calculation::Store(ValueSource::Fixed(0, r0)));
+            let f1 = g.add_calculation(Calculation::Store(ValueSource::Fixed(1, rm1)));
+            let a0 = g.add_calculation(Calculation::Store(ValueSource::Advice(0, r1)));
+            let a1 = g.add_calculation(Calculation::Store(ValueSource::Advice(1, r2)));
+            let i0 = g.add_calculation(Calculation::Store(ValueSource::Instance(0, r0)));
 
-        // Operations on all types of value sources.
-        let add = g.add_calculation(Calculation::Add(f0, a0));
-        let sub = g.add_calculation(Calculation::Sub(a1, i0));
-        let mul = g.add_calculation(Calculation::Mul(add, sub));
-        let sq = g.add_calculation(Calculation::Square(a0));
-        let dbl = g.add_calculation(Calculation::Double(f1));
-        let neg = g.add_calculation(Calculation::Negate(mul));
-        let wb = g.add_calculation(Calculation::Mul(add, ValueSource::Beta()));
-        let wt = g.add_calculation(Calculation::Add(wb, ValueSource::Theta()));
-        let wc = g.add_calculation(Calculation::Sub(wt, ValueSource::TrashChallenge()));
+            // Operations on all types of value sources.
+            let add = g.add_calculation(Calculation::Add(f0, a0));
+            let sub = g.add_calculation(Calculation::Sub(a1, i0));
+            let mul = g.add_calculation(Calculation::Mul(add, sub));
+            let sq = g.add_calculation(Calculation::Square(a0));
+            let dbl = g.add_calculation(Calculation::Double(f1));
+            let neg = g.add_calculation(Calculation::Negate(mul));
+            let wb = g.add_calculation(Calculation::Mul(add, beta));
+            let wt = g.add_calculation(Calculation::Add(wb, theta));
+            let wc = g.add_calculation(Calculation::Sub(wt, tc));
 
-        // Constant as a Calculation operand.
-        let with_const = g.add_calculation(Calculation::Add(neg, ValueSource::Constant(2)));
+            // Constant as a Calculation operand.
+            let with_const = g.add_calculation(Calculation::Add(neg, ValueSource::Constant(2)));
 
-        // Horner calculation to compute linear combination on challenge Y of previous
-        // calculations.
-        g.add_calculation(Calculation::Horner(
-            ValueSource::PreviousValue(),
-            vec![sq, dbl, neg, wc, with_const],
-            ValueSource::Y(),
-        ));
-        check_graph(&g, 16, 0xCAFE);
+            // Linear combination of the previous calculations by Horner.
+            g.add_calculation(Calculation::Horner(
+                ValueSource::Constant(1),
+                vec![sq, dbl, neg, wc, with_const],
+                wb,
+            ));
+            g
+        };
+        check_graph(&hand_built(true), 16, 0xCAFE, false);
+        check_graph(&hand_built(false), 16, 0xCAFE, true);
 
         // Expression path: q * (a * b - c) + 7 * d.
         // Uses Sum / Product / Negated / Scaled simplifications inside
         // `add_expression`.
         let fixed_query = |col_idx, rot| {
-            Expression::<Fq>::Fixed(FixedQuery {
+            Expression::<F>::Fixed(FixedQuery {
                 index: Some(col_idx),
                 column_index: col_idx,
                 rotation: Rotation(rot),
             })
         };
         let advice_query = |col_idx, rot| {
-            Expression::<Fq>::Advice(AdviceQuery {
+            Expression::<F>::Advice(AdviceQuery {
                 index: Some(col_idx),
                 column_index: col_idx,
                 rotation: Rotation(rot),
             })
         };
         let instance_query = |col_idx, rot| {
-            Expression::<Fq>::Instance(InstanceQuery {
+            Expression::<F>::Instance(InstanceQuery {
                 index: Some(col_idx),
                 column_index: col_idx,
                 rotation: Rotation(rot),
@@ -1657,10 +1636,17 @@ mod tests {
 
         let expr = fixed_query(0, 0)
             * (advice_query(0, 0) * advice_query(1, 1) - advice_query(2, -1))
-            + Expression::Scaled(Box::new(instance_query(0, 0)), Fq::from(7u64));
+            + Expression::Scaled(Box::new(instance_query(0, 0)), F::from(7u64));
 
         let mut g = GraphEvaluator::default();
         let _ = g.add_expression(&expr);
-        check_graph(&g, 16, 0xBEEF);
+        check_graph(&g, 16, 0xBEEF, true);
+    }
+
+    #[test]
+    fn flat_matches_graph() {
+        check_graphs::<Fq>();
+        #[cfg(feature = "dev-curves")]
+        check_graphs::<midnight_curves::goldilocks::Goldilocks>();
     }
 }
