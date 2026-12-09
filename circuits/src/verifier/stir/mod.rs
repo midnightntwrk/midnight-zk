@@ -339,15 +339,15 @@ impl StirChips {
             .collect()
     }
 
-    /// The polynomial of coefficients `coeffs` at `x`.
+    /// The polynomials of coefficients `polys` at `x`, at most two.
     fn eval_coeffs(
         &self,
         l: &mut impl Layouter<F>,
-        coeffs: &[AssignedExt<F>],
+        polys: &[&[AssignedExt<F>]],
         x: &AssignedNative<F>,
-    ) -> Result<AssignedExt<F>, Error> {
+    ) -> Result<Vec<AssignedExt<F>>, Error> {
         let zero = self.native.assign_fixed(l, F::ZERO)?;
-        self.poseidon.horner(l, &zero, coeffs, x)
+        self.poseidon.horner(l, &zero, polys, x)
     }
 
     fn assign_exts(
@@ -653,7 +653,7 @@ impl Quotient {
         values: &[AssignedExt<F>],
         guard: &mut StirGuard,
     ) -> Result<Vec<AssignedExt<F>>, Error> {
-        let (native, ext) = (&chips.native, &chips.ext);
+        let native = &chips.native;
         let consts: Vec<F> = (0..values.len()).map(|s| subgroup_point(log_n, s)).collect();
 
         // `first^(e + 1)`, then `x^(e + 1)` at every point `x = first · c`.
@@ -670,19 +670,20 @@ impl Quotient {
                     .map(|t| consts[s].pow_vartime([1u64 << t]))
                     .collect();
                 let x_power = chips.pow_bits(l, &first_power, &self.exponent_bits, &bases)?;
-                let ans = chips.eval_coeffs(l, &self.ans, &x)?;
-                let den = chips.eval_coeffs(l, &self.den, &x)?;
+                let [ans, den] =
+                    <[_; 2]>::try_from(chips.eval_coeffs(l, &[&self.ans, &self.den], &x)?)
+                        .expect("two evaluations");
 
                 // `(g_i(x) - Ans(x)) / D(x)` times `(1 - (r x)^(e + 1)) / (1 - r x)`.
-                let rx_power = chips.ext.scale(l, &self.r_power, &x_power)?;
-                let numerator = ext.linear_combination(l, &[(-E::ONE, rx_power)], E::ONE)?;
-                let rx = chips.ext.scale(l, &self.r, &x)?;
-                let one_minus_rx = ext.linear_combination(l, &[(-E::ONE, rx)], E::ONE)?;
-                let denominator = chips.mul(l, &den, &one_minus_rx)?;
-                let inv = chips.inv_ext(l, &denominator, guard)?;
-                let diff = ext.sub(l, value, &ans)?;
-                let numerator = chips.mul(l, &diff, &numerator)?;
-                chips.mul(l, &numerator, &inv)
+                let (f, z) = chips.poseidon.quotient_point(
+                    l,
+                    (&x, &x_power),
+                    (&self.r, &self.r_power),
+                    (&den, &ans),
+                    value,
+                )?;
+                guard.push_ext(&z);
+                Ok(f)
             })
             .collect()
     }
@@ -1023,7 +1024,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 }
                 None => {
                     for (point, fold) in points.iter().zip(&folds) {
-                        let value = chips.eval_coeffs(l, &last, point)?;
+                        let value = chips.eval_coeffs(l, &[&last], point)?.remove(0);
                         guard.push_ext(&ext.sub(l, &value, fold)?);
                     }
                 }

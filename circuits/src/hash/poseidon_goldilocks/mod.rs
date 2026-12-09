@@ -62,8 +62,17 @@ fn coord(x: E, i: usize) -> F {
     ExtensionField::<F>::coord(&x, i)
 }
 
-/// The number of coefficients of a Horner evaluation per row.
-const HORNER_TERMS: usize = 4;
+/// The number of coefficients of a Horner evaluation per row and polynomial.
+const HORNER_TERMS: usize = 6;
+
+/// The number of polynomials of a Horner evaluation.
+const HORNER_POLYS: usize = 2;
+
+/// The column of the coordinate `i` of the coefficient `j` of polynomial `p`
+/// in a row of a Horner evaluation.
+fn horner_column(p: usize, j: usize, i: usize) -> usize {
+    1 + 2 * HORNER_POLYS + 2 * (HORNER_TERMS * p + j) + i
+}
 
 /// The number of cells of a permutation, its input and output included.
 const NB_CELLS: usize = WIDTH * (2 * HALF_FULL_ROUNDS + 2) + PARTIAL_ROUNDS - 1;
@@ -199,6 +208,7 @@ pub struct PoseidonGoldilocksConfig {
     inner_product: Selector,
     ext_mul: ExtMulConfig,
     horner: Selector,
+    quotient: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -220,7 +230,8 @@ impl PoseidonGoldilocksChip {
         meta: &mut ConstraintSystem<F>,
         advice: [Column<Advice>; NB_POSEIDON_COLS],
     ) -> PoseidonGoldilocksConfig {
-        advice[..WIDTH].iter().for_each(|c| meta.enable_equality(*c));
+        let copied = horner_column(HORNER_POLYS - 1, HORNER_TERMS - 1, 1) + 1;
+        advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
         let selector = meta.selector();
         meta.create_gate("Poseidon permutation", |meta| {
             let cells: Vec<_> = (0..NB_CELLS)
@@ -267,19 +278,56 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(inner_product, ids.collect::<Vec<_>>())
         });
         let ext_mul = ExtMulConfig::configure(meta, &advice);
+        let x: E = ExtensionField::<F>::from_coords(&[F::ZERO, F::ONE]);
+        let w = coord(x.square(), 0);
 
-        // A point `x`, an accumulator `acc` and coefficients `c_1, c_2, ...`,
-        // then `(((acc x + c_1) x + c_2) x + ...)` on the next row.
+        // A point `x`, and per polynomial an accumulator `acc` and coefficients
+        // `c_1, c_2, ...`, then `(((acc x + c_1) x + c_2) x + ...)` on the next
+        // row.
         let horner = meta.selector();
         meta.create_gate("Horner", |meta| {
             let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
-            let ids = (0..2).map(|i| {
-                let acc = (0..HORNER_TERMS).fold(cur[1 + i].clone(), |acc, j| {
-                    acc * cur[0].clone() + cur[3 + 2 * j + i].clone()
+            let ids = (0..2 * HORNER_POLYS).map(|t| {
+                let (p, i) = (t / 2, t % 2);
+                let acc = (0..HORNER_TERMS).fold(cur[1 + t].clone(), |acc, j| {
+                    acc * cur[0].clone() + cur[horner_column(p, j, i)].clone()
                 });
-                next[1 + i].clone() - acc
+                next[1 + t].clone() - acc
             });
             Constraints::with_selector(horner, ids.collect::<Vec<_>>())
+        });
+
+        // Points `x` and `y`, then `r`, `s`, `d`, `a`, `v`, `u`, `z` and `f`
+        // in the extension, such that `z = u d (1 - r x) - 1` and
+        // `f = (v - a) (1 - s y) u`.
+        let quotient = meta.selector();
+        meta.create_gate("quotient point", |meta| {
+            let c: Vec<_> =
+                (0..18).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
+            let ext = |i: usize| [c[i].clone(), c[i + 1].clone()];
+            let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
+                [
+                    a[0].clone() * b[0].clone() + a[1].clone() * b[1].clone() * w,
+                    a[0].clone() * b[1].clone() + a[1].clone() * b[0].clone(),
+                ]
+            };
+            let one_minus = |a: [Expression<F>; 2], t: &Expression<F>| {
+                [
+                    Expression::Constant(F::ONE) - a[0].clone() * t.clone(),
+                    -(a[1].clone() * t.clone()),
+                ]
+            };
+            let [r, s, d, a, v, u, z, f] = [2, 4, 6, 8, 10, 12, 14, 16].map(ext);
+            let product = mul(u.clone(), mul(d, one_minus(r, &c[0])));
+            let diff = [v[0].clone() - a[0].clone(), v[1].clone() - a[1].clone()];
+            let fraction = mul(mul(diff, one_minus(s, &c[1])), u);
+            let ids = vec![
+                z[0].clone() - product[0].clone() + Expression::Constant(F::ONE),
+                z[1].clone() - product[1].clone(),
+                f[0].clone() - fraction[0].clone(),
+                f[1].clone() - fraction[1].clone(),
+            ];
+            Constraints::with_selector(quotient, ids)
         });
         PoseidonGoldilocksConfig {
             advice,
@@ -288,6 +336,7 @@ impl PoseidonGoldilocksChip {
             inner_product,
             ext_mul,
             horner,
+            quotient,
         }
     }
 
@@ -421,49 +470,104 @@ impl PoseidonGoldilocksChip {
         &self.config.ext_mul
     }
 
-    /// `Σ_i coeffs[i] x^i`, where `zero` is a cell constrained to zero.
+    /// `Σ_i p[i] x^i` for every polynomial `p` of `polys`, at most
+    /// [`HORNER_POLYS`], where `zero` is a cell constrained to zero.
     pub fn horner(
         &self,
         layouter: &mut impl Layouter<F>,
         zero: &AssignedNative<F>,
-        coeffs: &[AssignedExt<F>],
+        polys: &[&[AssignedExt<F>]],
         x: &AssignedNative<F>,
-    ) -> Result<AssignedExt<F>, Error> {
+    ) -> Result<Vec<AssignedExt<F>>, Error> {
+        assert!(
+            polys.len() <= HORNER_POLYS,
+            "too many polynomials for a Horner evaluation"
+        );
         let config = &self.config;
-        // The coefficients from the highest, after zeros up to a multiple of
-        // the coefficients per row.
-        let padding = coeffs.len().next_multiple_of(HORNER_TERMS) - coeffs.len();
+        // The coefficients from the highest, after zeros up to a common
+        // multiple of the coefficients per row.
+        let len = polys.iter().map(|p| p.len()).max().unwrap_or(0).next_multiple_of(HORNER_TERMS);
         let zero_ext = AssignedExt(vec![zero.clone(), zero.clone()]);
-        let coeffs: Vec<_> =
-            std::iter::repeat_n(&zero_ext, padding).chain(coeffs.iter().rev()).collect();
+        let polys: Vec<Vec<_>> = (0..HORNER_POLYS)
+            .map(|p| {
+                let coeffs = polys.get(p).copied().unwrap_or(&[]);
+                let padding = std::iter::repeat_n(&zero_ext, len - coeffs.len());
+                padding.chain(coeffs.iter().rev()).collect()
+            })
+            .collect();
         layouter.assign_region(
             || "Horner",
             |mut region| {
-                let mut acc = zero_ext.clone();
-                for (i, cell) in acc.0.iter().enumerate() {
-                    cell.copy_advice(|| "acc", &mut region, config.advice[1 + i], 0)?;
+                let mut accs = vec![zero_ext.clone(); HORNER_POLYS];
+                for (t, cell) in accs.iter().flat_map(|a| &a.0).enumerate() {
+                    cell.copy_advice(|| "acc", &mut region, config.advice[1 + t], 0)?;
                 }
-                for (row, chunk) in coeffs.chunks(HORNER_TERMS).enumerate() {
+                for row in 0..len / HORNER_TERMS {
                     config.horner.enable(&mut region, row)?;
                     x.copy_advice(|| "x", &mut region, config.advice[0], row)?;
-                    for (j, c) in chunk.iter().enumerate() {
-                        for (i, cell) in c.0.iter().enumerate() {
-                            let col = config.advice[3 + 2 * j + i];
-                            cell.copy_advice(|| "coeff", &mut region, col, row)?;
+                    for (p, (coeffs, acc)) in polys.iter().zip(accs.iter_mut()).enumerate() {
+                        let chunk = &coeffs[HORNER_TERMS * row..HORNER_TERMS * (row + 1)];
+                        for (j, c) in chunk.iter().enumerate() {
+                            for (i, cell) in c.0.iter().enumerate() {
+                                let col = config.advice[horner_column(p, j, i)];
+                                cell.copy_advice(|| "coeff", &mut region, col, row)?;
+                            }
                         }
+                        let value = chunk.iter().fold(acc.value(), |acc, c| {
+                            acc.zip(x.value()).zip(c.value()).map(|((a, x), c)| a * x + c)
+                        });
+                        let coords = (0..2).map(|i| {
+                            let v = value.map(|v| coord(v, i));
+                            let col = config.advice[1 + 2 * p + i];
+                            let cell = region.assign_advice(|| "acc", col, row + 1, || v)?;
+                            Ok(AssignedNative::from_cell(cell))
+                        });
+                        *acc = AssignedExt(coords.collect::<Result<_, Error>>()?);
                     }
-                    let value = chunk.iter().fold(acc.value(), |acc, c| {
-                        acc.zip(x.value()).zip(c.value()).map(|((a, x), c)| a * x + c)
-                    });
+                }
+                Ok(accs[..polys.len()].to_vec())
+            },
+        )
+    }
+
+    /// `(f, z)` for `f = (v - a) (1 - s y) / (d (1 - r x))`, which is
+    /// well-defined if `z` is zero.
+    pub fn quotient_point(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        (x, y): (&AssignedNative<F>, &AssignedNative<F>),
+        (r, s): (&AssignedExt<F>, &AssignedExt<F>),
+        (d, a): (&AssignedExt<F>, &AssignedExt<F>),
+        v: &AssignedExt<F>,
+    ) -> Result<(AssignedExt<F>, AssignedExt<F>), Error> {
+        let config = &self.config;
+        let one_minus = |r: Value<E>, x: Value<F>| r.zip(x).map(|(r, x)| E::ONE - r * E::from(x));
+        let denominator = d.value() * one_minus(r.value(), x.value().copied());
+        let u = denominator.map(|d| d.invert().unwrap_or(E::ZERO));
+        let z = (denominator * u).map(|p| p - E::ONE);
+        let f = (v.value() - a.value()) * one_minus(s.value(), y.value().copied()) * u;
+        layouter.assign_region(
+            || "quotient point",
+            |mut region| {
+                config.quotient.enable(&mut region, 0)?;
+                x.copy_advice(|| "x", &mut region, config.advice[0], 0)?;
+                y.copy_advice(|| "y", &mut region, config.advice[1], 0)?;
+                for (k, e) in [r, s, d, a, v].into_iter().enumerate() {
+                    for (i, cell) in e.0.iter().enumerate() {
+                        cell.copy_advice(|| "input", &mut region, config.advice[2 + 2 * k + i], 0)?;
+                    }
+                }
+                let mut assign = |value: Value<E>, col: usize| {
                     let coords = (0..2).map(|i| {
                         let v = value.map(|v| coord(v, i));
-                        let col = config.advice[1 + i];
-                        let cell = region.assign_advice(|| "acc", col, row + 1, || v)?;
+                        let cell =
+                            region.assign_advice(|| "output", config.advice[col + i], 0, || v)?;
                         Ok(AssignedNative::from_cell(cell))
                     });
-                    acc = AssignedExt(coords.collect::<Result<_, Error>>()?);
-                }
-                Ok(acc)
+                    Ok::<_, Error>(AssignedExt(coords.collect::<Result<_, Error>>()?))
+                };
+                assign(u, 12)?;
+                Ok((assign(f, 16)?, assign(z, 14)?))
             },
         )
     }
