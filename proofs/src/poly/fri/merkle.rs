@@ -8,7 +8,7 @@ use ff::Field;
 #[cfg(feature = "dev-curves")]
 use midnight_curves::goldilocks::{
     Goldilocks,
-    poseidon::{WIDTH, permutation},
+    poseidon::{WIDTH, permutation, permutations},
 };
 use rayon::prelude::*;
 
@@ -26,6 +26,17 @@ pub trait MerkleHash<F>: Clone + Debug + Send + Sync + 'static {
 
     /// The digest of a node of children `left` and `right`.
     fn hash_node(left: &Digest, right: &Digest) -> Digest;
+
+    /// The digests of leaves holding `leaves[i]`, all of the same length.
+    fn hash_leaves(leaves: &[Vec<F>]) -> Vec<Digest> {
+        leaves.iter().map(|values| Self::hash_leaf(values)).collect()
+    }
+
+    /// The digests of the nodes of children `children[2i]` and
+    /// `children[2i + 1]`.
+    fn hash_nodes(children: &[Digest]) -> Vec<Digest> {
+        children.chunks(2).map(|pair| Self::hash_node(&pair[0], &pair[1])).collect()
+    }
 }
 
 const LEAF_PREFIX: u8 = 0;
@@ -87,7 +98,37 @@ impl MerkleHash<Goldilocks> for PoseidonGoldilocks {
         state[4..8].copy_from_slice(&digest_elements(right));
         elements_digest(&permutation(state))
     }
+
+    fn hash_leaves(leaves: &[Vec<Goldilocks>]) -> Vec<Digest> {
+        let len = leaves.first().map_or(0, Vec::len);
+        let mut states = vec![[Goldilocks::ZERO; WIDTH]; leaves.len()];
+        states.iter_mut().for_each(|state| state[RATE] = Goldilocks::ONE);
+        for start in (0..len).step_by(RATE) {
+            for (state, values) in states.iter_mut().zip(leaves) {
+                let chunk = &values[start..len.min(start + RATE)];
+                state[..chunk.len()].copy_from_slice(chunk);
+            }
+            permutations(&mut states);
+        }
+        states.iter().map(|state| elements_digest(state)).collect()
+    }
+
+    fn hash_nodes(children: &[Digest]) -> Vec<Digest> {
+        let mut states: Vec<_> = (children.chunks(2))
+            .map(|pair| {
+                let mut state = [Goldilocks::ZERO; WIDTH];
+                state[..4].copy_from_slice(&digest_elements(&pair[0]));
+                state[4..8].copy_from_slice(&digest_elements(&pair[1]));
+                state
+            })
+            .collect();
+        permutations(&mut states);
+        states.iter().map(|state| elements_digest(state)).collect()
+    }
 }
+
+/// The number of leaves, or of nodes, hashed together by a thread.
+pub(crate) const BATCH: usize = 64;
 
 /// A binary Merkle tree, with every layer stored from the leaves up.
 #[derive(Clone, Debug)]
@@ -108,9 +149,10 @@ impl MerkleTree {
         );
         let mut layers = vec![leaves];
         while layers.last().unwrap().len() > 1 {
-            let next = (layers.last().unwrap().par_chunks(2))
-                .map(|pair| H::hash_node(&pair[0], &pair[1]))
-                .collect();
+            let next = (layers.last().unwrap().par_chunks(2 * BATCH))
+                .map(H::hash_nodes)
+                .collect::<Vec<_>>()
+                .concat();
             layers.push(next);
         }
         MerkleTree { layers }

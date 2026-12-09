@@ -46,7 +46,7 @@ use crate::{
         fri::{
             DeepQuotient, FriCommitment, FriGuard, FriParams, bit_reverse, commit, commit_group,
             deep_quotient, deserialize_commitment, hash_values, lde_ext, leaf_values,
-            merkle::{Digest, MerkleHash, verify_multi_path},
+            merkle::{BATCH, Digest, MerkleHash, verify_multi_path},
             merkle_tree, prover_groups, read_commitment, read_digest, root_of_unity, sample_index,
             write_commitment, write_digest,
         },
@@ -218,16 +218,14 @@ impl<E: Field> Quotient<E> {
     }
 }
 
-/// Whether the digest of a leaf holding the coordinates of `seed` and `nonce`
-/// starts with a 64-bit word ending with `bits` zero bits.
-fn pow_valid<F: WithExtension, H: MerkleHash<F>>(seed: &F::Ext, nonce: F, bits: u32) -> bool {
-    let mut values: Vec<F> = (0..F::Ext::DEGREE).map(|i| seed.coord(i)).collect();
-    values.push(nonce);
-    let digest = H::hash_leaf(&values);
+/// Whether `digest`, of a squeezed seed followed by a nonce, starts with a
+/// 64-bit word ending with `bits` zero bits.
+fn pow_valid(digest: &Digest, bits: u32) -> bool {
     u64::from_le_bytes(digest[..8].try_into().unwrap()).trailing_zeros() >= bits
 }
 
-/// Writes a nonce whose digest with a squeezed seed passes [`pow_valid`].
+/// Writes a nonce such that the digest of the coordinates of a squeezed seed
+/// followed by the nonce passes [`pow_valid`].
 fn grind<F, H, T>(transcript: &mut T, bits: u32) -> io::Result<()>
 where
     F: WithExtension + TranscriptField<T::Hash>,
@@ -239,10 +237,17 @@ where
         return Ok(());
     }
     let seed = transcript.squeeze_challenge::<F::Ext>();
-    let nonce = (0..u64::MAX)
+    let seed: Vec<F> = (0..F::Ext::DEGREE).map(|i| seed.coord(i)).collect();
+    let nonce = (0..u64::MAX / BATCH as u64)
         .into_par_iter()
-        .map(F::from)
-        .find_any(|nonce| pow_valid::<F, H>(&seed, *nonce, bits))
+        .find_map_any(|b| {
+            let nonces = (b * BATCH as u64..(b + 1) * BATCH as u64).map(F::from);
+            let leaves: Vec<Vec<F>> = nonces.map(|n| [seed.as_slice(), &[n]].concat()).collect();
+            let digests = H::hash_leaves(&leaves);
+            (leaves.iter().zip(digests))
+                .find(|(_, digest)| pow_valid(digest, bits))
+                .map(|(leaf, _)| leaf[seed.len()])
+        })
         .expect("a valid nonce");
     transcript.write(&nonce)
 }
@@ -260,7 +265,9 @@ where
     }
     let seed = transcript.squeeze_challenge::<F::Ext>();
     let nonce: F = transcript.read()?;
-    Ok(pow_valid::<F, H>(&seed, nonce, bits))
+    let mut values: Vec<F> = (0..F::Ext::DEGREE).map(|i| seed.coord(i)).collect();
+    values.push(nonce);
+    Ok(pow_valid(&H::hash_leaf(&values), bits))
 }
 
 /// Writes a Merkle sibling to the proof, without absorbing it: the openings

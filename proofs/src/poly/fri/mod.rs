@@ -28,7 +28,7 @@ use std::{
 
 use blake2b_simd::State as Blake2bState;
 use ff::{Field, PrimeField};
-use merkle::{Digest, MerkleHash, MerkleTree, verify_path};
+use merkle::{BATCH, Digest, MerkleHash, MerkleTree, verify_path};
 use midnight_curves::{
     ff_ext::{ExtensionField, WithExtension},
     fft::best_fft,
@@ -293,9 +293,14 @@ where
     H: MerkleHash<F>,
 {
     let num_leaves = columns[0].len() / width;
-    let leaves = (0..num_leaves).into_par_iter();
-    let leaves = leaves.map(|j| hash_values::<F, E, H>(&leaf_values(columns, j, width)));
-    MerkleTree::new::<F, H>(leaves.collect())
+    let leaves = (0..num_leaves.div_ceil(BATCH)).into_par_iter().map(|b| {
+        let coords = (b * BATCH..num_leaves.min((b + 1) * BATCH)).map(|j| {
+            let values = leaf_values(columns, j, width);
+            values.iter().flat_map(|v| (0..E::DEGREE).map(|i| v.coord(i))).collect()
+        });
+        H::hash_leaves(&coords.collect::<Vec<_>>())
+    });
+    MerkleTree::new::<F, H>(leaves.collect::<Vec<_>>().concat())
 }
 
 /// The evaluations of the committed polynomials of a group, and their tree.
