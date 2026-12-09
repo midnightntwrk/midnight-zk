@@ -8,7 +8,7 @@ use midnight_circuits::{
         NativeChip, NativeConfig, NativeGadget, RangeCheckChip, RangeCheckConfig,
         native::NB_EXTRA_ARITH_FIXED_COLS,
     },
-    hash::poseidon_goldilocks::{PoseidonGoldilocksChip, PoseidonGoldilocksConfig, WIDTH},
+    hash::poseidon_goldilocks::{PoseidonGoldilocksChip, PoseidonGoldilocksConfig},
     instructions::BinaryInstructions,
     types::{ComposableChip, Instantiable},
     verifier::{
@@ -134,27 +134,17 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
     }
 
     fn configure(meta: &mut ConstraintSystem<F>) -> IvcConfig {
-        let advice: [_; WIDTH] = core::array::from_fn(|_| meta.advice_column());
+        let advice: [_; NB_ARITH_COLS] = core::array::from_fn(|_| meta.advice_column());
         advice.iter().for_each(|c| meta.enable_equality(*c));
-        let fixed: [_; WIDTH] = core::array::from_fn(|_| meta.fixed_column());
+        let fixed: [_; NB_ARITH_COLS + NB_EXTRA_ARITH_FIXED_COLS] =
+            core::array::from_fn(|_| meta.fixed_column());
         let instances = [meta.instance_column(), meta.instance_column()];
         let poseidon_advice = core::array::from_fn(|_| meta.advice_column());
         IvcConfig {
-            native: NativeChip::configure(
-                meta,
-                &(
-                    advice[..NB_ARITH_COLS].to_vec(),
-                    fixed[..NB_ARITH_COLS + NB_EXTRA_ARITH_FIXED_COLS].to_vec(),
-                    instances,
-                ),
-            ),
+            native: NativeChip::configure(meta, &(advice.to_vec(), fixed.to_vec(), instances)),
             range_check: RangeCheckChip::configure(
                 meta,
-                &(
-                    advice[..5].to_vec(),
-                    fixed[..4].to_vec(),
-                    RANGE_CHECK_BIT_LEN,
-                ),
+                &(advice.to_vec(), fixed[..4].to_vec(), RANGE_CHECK_BIT_LEN),
             ),
             poseidon: PoseidonGoldilocksChip::configure(meta, poseidon_advice),
         }
