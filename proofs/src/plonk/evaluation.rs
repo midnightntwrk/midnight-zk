@@ -213,6 +213,12 @@ pub struct FlatGraphEvaluator<F> {
     pub previous_value_idx: u32,
     /// Index of the final result.
     pub result_idx: u32,
+    /// Per operation, whether its result, and then its operands `a`, `b`
+    /// and `c`, are in the extension: they depend on the challenges or on
+    /// the previous value.
+    pub op_ext: Vec<[bool; 4]>,
+    /// Whether the final result is in the extension.
+    pub result_ext: bool,
 }
 
 impl<F: PrimeField> GraphEvaluator<F> {
@@ -430,6 +436,21 @@ impl<F: PrimeField> GraphEvaluator<F> {
 
         let values_len = intermediates_offset + self.num_intermediates;
         let result_idx = ops.last().map_or(0, |op| op.dst);
+        let mut is_ext = vec![false; values_len];
+        (challenge_offset..column_read_offset).for_each(|i| is_ext[i] = true);
+        let op_ext = (ops.iter())
+            .map(|op| {
+                let [a, b, c] = [op.a, op.b, op.c].map(|i| is_ext[i as usize]);
+                let ext = match op.kind {
+                    FlatOpKind::Add | FlatOpKind::Sub | FlatOpKind::Mul => a || b,
+                    FlatOpKind::Square | FlatOpKind::Double | FlatOpKind::Negate => a,
+                    FlatOpKind::MulAdd => a || b || c,
+                };
+                is_ext[op.dst as usize] = ext;
+                [ext, a, b, c]
+            })
+            .collect();
+        let result_ext = is_ext[result_idx as usize];
 
         FlatGraphEvaluator {
             constants: self.constants.clone(),
@@ -443,6 +464,8 @@ impl<F: PrimeField> GraphEvaluator<F> {
             y_idx,
             previous_value_idx,
             result_idx,
+            op_ext,
+            result_ext,
         }
     }
 }
@@ -566,8 +589,15 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
             .map(|&rot| ((rot as isize) << log_scale) as usize)
             .collect();
 
-        // BATCH values buffers, reused across batches.
+        // BATCH values buffers, reused across batches, in the extension and in
+        // the base field: an operation is evaluated in the base field when its
+        // operands are.
         let mut bufs: [Vec<E>; BATCH] = std::array::from_fn(|_| template_buf.to_vec());
+        let mut base: [Vec<F>; BATCH] = std::array::from_fn(|_| {
+            let mut buf = vec![F::ZERO; self.values_len];
+            buf[..self.constants.len()].copy_from_slice(&self.constants);
+            buf
+        });
         let mut all_rots: [Vec<usize>; BATCH] = std::array::from_fn(|_| vec![0usize; num_rots]);
 
         let mut pos = 0;
@@ -583,62 +613,84 @@ impl<F: PrimeField> FlatGraphEvaluator<F> {
                 bufs[b][pv_i] = output[pos + b];
                 for cr in &self.column_reads {
                     let rot = all_rots[b][cr.rot_idx as usize];
-                    bufs[b][cr.dst as usize] = E::from(match cr.col_type {
+                    base[b][cr.dst as usize] = match cr.col_type {
                         COL_TYPE_FIXED => fixed[cr.col_idx as usize][rot],
                         COL_TYPE_ADVICE => advice[cr.col_idx as usize][rot],
                         COL_TYPE_INSTANCE => instance[cr.col_idx as usize][rot],
                         _ => unreachable!(),
-                    });
+                    };
                 }
             }
 
             // Execute ops — one dispatch, BATCH unrolled field operations.
-            for op in &self.ops {
+            for (op, ext) in self.ops.iter().zip(&self.op_ext) {
                 let d = op.dst as usize;
                 let a = op.a as usize;
                 let bi = op.b as usize;
                 let c = op.c as usize;
+                if ext[0] {
+                    for b in 0..BATCH {
+                        let get = |i: usize, ext: bool| match ext {
+                            true => bufs[b][i],
+                            false => E::from(base[b][i]),
+                        };
+                        let (x, y, z) = (get(a, ext[1]), get(bi, ext[2]), get(c, ext[3]));
+                        bufs[b][d] = match op.kind {
+                            FlatOpKind::Add => x + y,
+                            FlatOpKind::Sub => x - y,
+                            FlatOpKind::Mul => x * y,
+                            FlatOpKind::Square => x.square(),
+                            FlatOpKind::Double => x.double(),
+                            FlatOpKind::Negate => -x,
+                            FlatOpKind::MulAdd => x * y + z,
+                        };
+                    }
+                    continue;
+                }
                 match op.kind {
                     FlatOpKind::Add => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a] + bufs[b][bi];
+                            base[b][d] = base[b][a] + base[b][bi];
                         }
                     }
                     FlatOpKind::Sub => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a] - bufs[b][bi];
+                            base[b][d] = base[b][a] - base[b][bi];
                         }
                     }
                     FlatOpKind::Mul => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a] * bufs[b][bi];
+                            base[b][d] = base[b][a] * base[b][bi];
                         }
                     }
                     FlatOpKind::Square => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a].square();
+                            base[b][d] = base[b][a].square();
                         }
                     }
                     FlatOpKind::Double => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a].double();
+                            base[b][d] = base[b][a].double();
                         }
                     }
                     FlatOpKind::Negate => {
                         for b in 0..BATCH {
-                            bufs[b][d] = -bufs[b][a];
+                            base[b][d] = -base[b][a];
                         }
                     }
                     FlatOpKind::MulAdd => {
                         for b in 0..BATCH {
-                            bufs[b][d] = bufs[b][a] * bufs[b][bi] + bufs[b][c];
+                            base[b][d] = base[b][a] * base[b][bi] + base[b][c];
                         }
                     }
                 }
             }
 
             for b in 0..BATCH {
-                output[pos + b] = bufs[b][result_i];
+                output[pos + b] = match self.result_ext {
+                    true => bufs[b][result_i],
+                    false => E::from(base[b][result_i]),
+                };
             }
             pos += BATCH;
         }
@@ -681,6 +733,8 @@ impl<F: PrimeField> Evaluator<F> {
             y_idx: 0,
             previous_value_idx: 0,
             result_idx: 0,
+            op_ext: Vec::new(),
+            result_ext: false,
         };
         let mut ev = Evaluator {
             custom_gates: GraphEvaluator::default(),
