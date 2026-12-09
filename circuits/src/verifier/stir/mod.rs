@@ -595,6 +595,26 @@ impl Quotient {
         })
     }
 
+    /// `c^(e + 1)` for the points `c` of the subgroup of order `arity`, in
+    /// bit-reversed order.
+    fn coset_powers(
+        &self,
+        l: &mut impl Layouter<F>,
+        chips: &StirChips,
+        arity: usize,
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        let one = chips.native.assign_fixed(l, F::ONE)?;
+        let log_arity = arity.trailing_zeros();
+        (0..arity)
+            .map(|s| {
+                let c = subgroup_point(log_arity, s);
+                let bases: Vec<F> =
+                    (0..self.exponent_bits.len()).map(|t| c.pow_vartime([1u64 << t])).collect();
+                chips.pow_bits(l, &one, &self.exponent_bits, &bases)
+            })
+            .collect()
+    }
+
     /// `f_{i+1}` at the points of a leaf of the domain of size `2^log_n`,
     /// whose first point is `first`, for the values `values` of `g_i`
     /// there.
@@ -604,7 +624,7 @@ impl Quotient {
         chips: &StirChips,
         first: &AssignedNative<F>,
         log_n: u32,
-        values: &[AssignedExt<F>],
+        (values, coset_powers): (&[AssignedExt<F>], &[AssignedNative<F>]),
         guard: &mut StirGuard,
     ) -> Result<Vec<AssignedExt<F>>, Error> {
         let native = &chips.native;
@@ -620,10 +640,6 @@ impl Quotient {
         (values.iter().enumerate())
             .map(|(s, value)| {
                 let x = native.mul_by_constant(l, first, consts[s])?;
-                let bases: Vec<F> = (0..self.exponent_bits.len())
-                    .map(|t| consts[s].pow_vartime([1u64 << t]))
-                    .collect();
-                let x_power = chips.pow_bits(l, &first_power, &self.exponent_bits, &bases)?;
                 let polys: Vec<_> =
                     std::iter::once(&self.b).chain(&self.v).map(Vec::as_slice).collect();
                 let mut evals = vec![];
@@ -637,7 +653,7 @@ impl Quotient {
                 // `(g_i(x) - Ans(x)) / D(x)` times `(1 - (r x)^(e + 1)) / (1 - r x)`.
                 let (f, z) = chips.poseidon.quotient_point(
                     l,
-                    (&x, &x_power),
+                    (&x, (&first_power, &coset_powers[s])),
                     (&self.r, &self.r_power),
                     (&self.r_out, &self.weight_out),
                     (&b, &v),
@@ -837,7 +853,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
         let alpha = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
         let deep = Deep::new(l, chips, queries, &alpha)?;
         let mut root = transcript.read::<StirCommitment>(l, chips, &[])?.root;
-        let mut quotient: Option<Quotient> = None;
+        let mut quotient: Option<(Quotient, Vec<AssignedNative<F>>)> = None;
         let mut degree = 1usize << k;
         for i in 0..=rounds {
             let log_n = log_n - i;
@@ -926,12 +942,14 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 for (j, b) in bits.iter().enumerate() {
                     let x =
                         chips.pow_bits(l, &firsts[j], &b[..LOG_FOLDING as usize], &low_bases)?;
-                    sampled.push(deep.eval(l, chips, &x, &rows[j], &mut guard)?);
+                    let value = deep.eval(l, chips, &x, &rows[j], &mut guard)?;
+                    sampled.push((x, value));
                 }
             }
 
             // The opened leaves of `f_i`.
-            let sampled_values: Vec<Option<E>> = sampled.iter().map(|v| known(v.value())).collect();
+            let sampled_values: Vec<Option<E>> =
+                sampled.iter().map(|(_, v)| known(v.value())).collect();
             let opened = parse_openings(
                 &leaf_positions,
                 log_n - LOG_FOLDING,
@@ -960,15 +978,13 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 let values: Vec<E> =
                     (0..arity).map(|s| o.map_or(E::ZERO, |o| o.values[s])).collect();
                 let mut values = chips.assign_exts(l, &values)?;
+                let first = (&firsts[j], &chips.inv_base(l, &firsts[j], &mut guard)?);
                 if i == 0 {
-                    // The value at the sampled position is that of the DEEP quotient.
-                    let mut selected = values.clone();
-                    for bit in &b[..LOG_FOLDING as usize] {
-                        selected = (selected.chunks(2))
-                            .map(|pair| ext.select(l, bit, &pair[1], &pair[0]))
-                            .collect::<Result<_, _>>()?;
-                    }
-                    guard.push_ext(&ext.sub(l, &selected[0], &sampled[j])?);
+                    // The value at the sampled position, that of the interpolant of the
+                    // leaf at its point, is that of the DEEP quotient.
+                    let point = ext.embed(l, &sampled[j].0)?;
+                    let (selected, _) = chips.poseidon.fold(l, &values, &point, first)?;
+                    guard.push_ext(&ext.sub(l, &selected, &sampled[j].1)?);
                 }
                 let coords: Vec<_> = values.iter().flat_map(|v| v.0.clone()).collect();
                 let path = StirChips::path_values(
@@ -983,11 +999,17 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     &root,
                     &mut guard,
                 )?;
-                if let Some(quotient) = &quotient {
-                    values =
-                        quotient.eval_leaf(l, chips, &firsts[j], log_n, &values, &mut guard)?;
+                if let Some((quotient, powers)) = &quotient {
+                    values = quotient.eval_leaf(
+                        l,
+                        chips,
+                        &firsts[j],
+                        log_n,
+                        (&values, powers),
+                        &mut guard,
+                    )?;
                 }
-                let (fold, point) = self.fold_leaf(l, &values, &beta, &firsts[j], &mut guard)?;
+                let (fold, point) = chips.poseidon.fold(l, &values, &beta, first)?;
                 folds.push(fold);
                 points.push(point);
             }
@@ -995,9 +1017,11 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             match next {
                 Some((next_root, r_out, value)) => {
                     let r = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
-                    quotient = Some(Quotient::new(
+                    let next = Quotient::new(
                         l, chips, r_out, &value, points, &leaves, &folds, r, &mut guard,
-                    )?);
+                    )?;
+                    let powers = next.coset_powers(l, chips, arity)?;
+                    quotient = Some((next, powers));
                     root = next_root;
                 }
                 None => {
@@ -1009,21 +1033,6 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             }
         }
         Ok(guard)
-    }
-
-    /// The fold by `beta` of the values of a leaf whose first position has the
-    /// point `first`, and the point of the fold, `first^K`.
-    fn fold_leaf(
-        &self,
-        l: &mut impl Layouter<F>,
-        values: &[AssignedExt<F>],
-        beta: &AssignedExt<F>,
-        first: &AssignedNative<F>,
-        guard: &mut StirGuard,
-    ) -> Result<(AssignedExt<F>, AssignedNative<F>), Error> {
-        let chips = &self.chips;
-        let first_inv = chips.inv_base(l, first, guard)?;
-        chips.poseidon.fold(l, values, beta, (first, &first_inv))
     }
 }
 

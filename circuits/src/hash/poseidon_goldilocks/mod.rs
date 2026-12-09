@@ -339,14 +339,14 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(horner, ids.collect::<Vec<_>>())
         });
 
-        // Points `x` and `y`, then `r`, `s`, `o`, `w`, `b`, `v`, `g`, `u`, `z`
-        // and `f` in the extension, such that, for `d = (x - o) v` and
-        // `a = b (x - o) + w v`, `z = u d (1 - r x) - 1` and
-        // `f = (g - a) (1 - s y) u`.
+        // A point `x` and a factor `p` of `y = p q`, then `r`, `s`, `o`, `w`,
+        // `b`, `v`, `g`, `u`, `z` and `f` in the extension, then the factor `q`,
+        // such that, for `d = (x - o) v` and `a = b (x - o) + w v`,
+        // `z = u d (1 - r x) - 1` and `f = (g - a) (1 - s y) u`.
         let quotient = meta.selector();
         meta.create_gate("quotient point", |meta| {
             let c: Vec<_> =
-                (0..22).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
+                (0..23).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
             let ext = |i: usize| [c[i].clone(), c[i + 1].clone()];
             let one = || Expression::Constant(F::ONE);
             let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
@@ -370,7 +370,7 @@ impl PoseidonGoldilocksChip {
             let a = add(mul(b, x_minus_o), mul(w_out, v));
             let product = mul(u.clone(), mul(d, one_minus(r, &c[0])));
             let diff = [g[0].clone() - a[0].clone(), g[1].clone() - a[1].clone()];
-            let fraction = mul(mul(diff, one_minus(s, &c[1])), u);
+            let fraction = mul(mul(diff, one_minus(s, &(c[1].clone() * c[22].clone()))), u);
             let ids = vec![
                 z[0].clone() - product[0].clone() + one(),
                 z[1].clone() - product[1].clone(),
@@ -693,13 +693,13 @@ impl PoseidonGoldilocksChip {
     }
 
     /// `(f, z)` for `f = (g - a) (1 - s y) / (d (1 - r x))`, which is
-    /// well-defined if `z` is zero, where `d = (x - o) v` and
+    /// well-defined if `z` is zero, where `y = p q`, `d = (x - o) v` and
     /// `a = b (x - o) + w v`.
     #[allow(clippy::too_many_arguments)]
     pub fn quotient_point(
         &self,
         layouter: &mut impl Layouter<F>,
-        (x, y): (&AssignedNative<F>, &AssignedNative<F>),
+        (x, (p, q)): (&AssignedNative<F>, (&AssignedNative<F>, &AssignedNative<F>)),
         (r, s): (&AssignedExt<F>, &AssignedExt<F>),
         (o, w): (&AssignedExt<F>, &AssignedExt<F>),
         (b, v): (&AssignedExt<F>, &AssignedExt<F>),
@@ -713,13 +713,15 @@ impl PoseidonGoldilocksChip {
         let denominator = d * one_minus(r.value(), x.value().copied());
         let u = denominator.map(|d| d.invert().unwrap_or(E::ZERO));
         let z = (denominator * u).map(|p| p - E::ONE);
-        let f = (g.value() - a) * one_minus(s.value(), y.value().copied()) * u;
+        let y = p.value().zip(q.value()).map(|(p, q)| *p * q);
+        let f = (g.value() - a) * one_minus(s.value(), y) * u;
         layouter.assign_region(
             || "quotient point",
             |mut region| {
                 config.quotient.enable(&mut region, 0)?;
                 x.copy_advice(|| "x", &mut region, config.advice[0], 0)?;
-                y.copy_advice(|| "y", &mut region, config.advice[1], 0)?;
+                p.copy_advice(|| "p", &mut region, config.advice[1], 0)?;
+                q.copy_advice(|| "q", &mut region, config.advice[22], 0)?;
                 for (k, e) in [r, s, o, w, b, v, g].into_iter().enumerate() {
                     for (i, cell) in e.0.iter().enumerate() {
                         cell.copy_advice(|| "input", &mut region, config.advice[2 + 2 * k + i], 0)?;
