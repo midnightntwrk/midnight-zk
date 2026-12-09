@@ -148,6 +148,12 @@ impl Goldilocks {
         Self(unsafe { add_no_canonicalize_trashing_input(t0, t1) })
     }
 
+    /// Reduces `x_lo + 2^64 x_hi` modulo `p`, possibly not to canonical form.
+    #[inline(always)]
+    fn reduce96(x_lo: u64, x_hi: u32) -> Self {
+        Self(unsafe { add_no_canonicalize_trashing_input(x_lo, x_hi as u64 * EPSILON) })
+    }
+
     /// Reduces `x_lo + 2^128 x_hi` modulo `p`, possibly not to canonical form,
     /// assuming it is smaller than `2^160 - 2^128 + 2^96`.
     #[inline(always)]

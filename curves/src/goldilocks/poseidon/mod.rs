@@ -18,10 +18,20 @@
 //! A round adds the round constants to the state, applies the S-box to every
 //! element (full rounds) or to the first one (partial rounds), and multiplies
 //! the state by the MDS matrix.
+//!
+//! The off-circuit permutation is ported from Plonky2
+//! (<https://github.com/0xPolygonZero/plonky2>), Copyright (c) 2022 The Plonky2
+//! Authors, licensed under MIT or Apache-2.0: the partial rounds use sparse
+//! matrices, and the MDS matrix is applied in the frequency domain (adapted
+//! there from Winterfell).
 
 mod constants;
 
-use constants::ROUND_CONSTANTS;
+use constants::{
+    FAST_PARTIAL_FIRST_ROUND_CONSTANT, FAST_PARTIAL_ROUND_CONSTANTS,
+    FAST_PARTIAL_ROUND_INITIAL_MATRIX, FAST_PARTIAL_ROUND_VS, FAST_PARTIAL_ROUND_W_HATS,
+    ROUND_CONSTANTS,
+};
 use ff::Field;
 
 use super::Goldilocks as F;
@@ -57,38 +67,202 @@ pub fn sbox(x: F) -> F {
     x3.square() * x
 }
 
-/// The product of the MDS matrix and `state`, each row accumulated without
-/// reduction, as its entries are small.
+/// The product of the MDS matrix and `state`: the circulant part applies to
+/// the low and high halves of the elements in the frequency domain, without
+/// overflow, and the result is reduced once.
+#[inline(always)]
 fn mds_layer(state: &[F; WIDTH]) -> [F; WIDTH] {
-    core::array::from_fn(|r| {
-        let row =
-            (0..WIDTH).map(|i| (MDS_CIRC[(i + WIDTH - r) % WIDTH] as u128) * state[i].0 as u128);
-        let diag = if r == 0 {
-            MDS_DIAG_0 as u128 * state[0].0 as u128
-        } else {
-            0
-        };
-        F::reduce128(row.sum::<u128>() + diag)
-    })
+    let low = mds_multiply_freq(state.map(|x| x.0 as u32 as u64));
+    let high = mds_multiply_freq(state.map(|x| x.0 >> 32));
+    let mut result: [F; WIDTH] = core::array::from_fn(|r| {
+        let s = low[r] as u128 + ((high[r] as u128) << 32);
+        F::reduce96(s as u64, (s >> 64) as u32)
+    });
+    let s = MDS_DIAG_0 as u128 * state[0].0 as u128;
+    result[0] += F::reduce96(s as u64, (s >> 64) as u32);
+    result
+}
+
+/// The rounds of indices `rounds`, all of them full.
+#[inline(always)]
+fn full_rounds(state: &mut [F; WIDTH], rounds: core::ops::Range<usize>) {
+    for round in rounds {
+        state.iter_mut().zip(&ROUND_CONSTANTS[round]).for_each(|(x, c)| *x += F(*c));
+        state.iter_mut().for_each(|x| *x = sbox(*x));
+        *state = mds_layer(state);
+    }
+}
+
+/// The partial rounds, as a dense matrix followed by sparse ones: every round
+/// matrix is `[[m_00, v], [ŵ, Id]]` up to a change of basis.
+#[inline(always)]
+fn partial_rounds(state: &mut [F; WIDTH]) {
+    state
+        .iter_mut()
+        .zip(&FAST_PARTIAL_FIRST_ROUND_CONSTANT)
+        .for_each(|(x, c)| *x += F(*c));
+    let mut init = [F::ZERO; WIDTH];
+    init[0] = state[0];
+    for (r, row) in FAST_PARTIAL_ROUND_INITIAL_MATRIX.iter().enumerate() {
+        for (c, t) in row.iter().enumerate() {
+            init[c + 1] += state[r + 1] * F(*t);
+        }
+    }
+    *state = init;
+    for (i, c) in FAST_PARTIAL_ROUND_CONSTANTS.iter().enumerate() {
+        state[0] = sbox(state[0]) + F(*c);
+        // `m_00 s_0 + ŵ · s_{1..}`, over 160 bits.
+        let (mut lo, mut hi) = (
+            (MDS_CIRC[0] + MDS_DIAG_0) as u128 * state[0].0 as u128,
+            0u32,
+        );
+        for (j, w) in FAST_PARTIAL_ROUND_W_HATS[i].iter().enumerate() {
+            let carry;
+            (lo, carry) = lo.overflowing_add(*w as u128 * state[j + 1].0 as u128);
+            hi += carry as u32;
+        }
+        let s0 = state[0];
+        let lo_hi = F::reduce96((lo >> 64) as u64, hi).0;
+        state[0] = F::reduce128(((lo_hi as u128) << 64) + (lo as u64 as u128));
+        for (j, v) in FAST_PARTIAL_ROUND_VS[i].iter().enumerate() {
+            state[j + 1] = F::reduce128(state[j + 1].0 as u128 + s0.0 as u128 * *v as u128);
+        }
+    }
 }
 
 /// The Poseidon permutation.
 pub fn permutation(mut state: [F; WIDTH]) -> [F; WIDTH] {
-    let partial = HALF_FULL_ROUNDS..HALF_FULL_ROUNDS + PARTIAL_ROUNDS;
-    for (round, rc) in ROUND_CONSTANTS.iter().enumerate() {
-        state.iter_mut().zip(rc).for_each(|(x, c)| *x += F::from_u64_reduced(*c));
-        match partial.contains(&round) {
-            true => state[0] = sbox(state[0]),
-            false => state.iter_mut().for_each(|x| *x = sbox(*x)),
-        }
-        state = mds_layer(&state);
-    }
+    full_rounds(&mut state, 0..HALF_FULL_ROUNDS);
+    partial_rounds(&mut state);
+    full_rounds(
+        &mut state,
+        HALF_FULL_ROUNDS + PARTIAL_ROUNDS..2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS,
+    );
     state
+}
+
+/// The circulant part of the MDS matrix times `state`, for elements below
+/// `2^32`, through 4-point FFTs (Plonky2, adapted from Winterfell's
+/// `mds_f64_12x12.rs`). The output is not reduced.
+#[inline(always)]
+const fn mds_multiply_freq(state: [u64; 12]) -> [u64; 12] {
+    const BLOCK_ONE: [i64; 3] = [16, 32, 16];
+    const BLOCK_TWO: [(i64, i64); 3] = [(2, -1), (-4, 1), (16, 1)];
+    const BLOCK_THREE: [i64; 3] = [-1, -8, 2];
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11] = state;
+    let (u0, u1, u2) = fft4_real([s0, s3, s6, s9]);
+    let (u4, u5, u6) = fft4_real([s1, s4, s7, s10]);
+    let (u8, u9, u10) = fft4_real([s2, s5, s8, s11]);
+    let [v0, v4, v8] = block1([u0, u4, u8], BLOCK_ONE);
+    let [v1, v5, v9] = block2([u1, u5, u9], BLOCK_TWO);
+    let [v2, v6, v10] = block3([u2, u6, u10], BLOCK_THREE);
+    let [s0, s3, s6, s9] = ifft4_real_unreduced((v0, v1, v2));
+    let [s1, s4, s7, s10] = ifft4_real_unreduced((v4, v5, v6));
+    let [s2, s5, s8, s11] = ifft4_real_unreduced((v8, v9, v10));
+    [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11]
+}
+
+#[inline(always)]
+const fn block1(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
+    let [x0, x1, x2] = x;
+    let [y0, y1, y2] = y;
+    [
+        x0 * y0 + x1 * y2 + x2 * y1,
+        x0 * y1 + x1 * y0 + x2 * y2,
+        x0 * y2 + x1 * y1 + x2 * y0,
+    ]
+}
+
+/// Products of complex numbers, with Karatsuba.
+#[inline(always)]
+const fn block2(x: [(i64, i64); 3], y: [(i64, i64); 3]) -> [(i64, i64); 3] {
+    let [(x0r, x0i), (x1r, x1i), (x2r, x2i)] = x;
+    let [(y0r, y0i), (y1r, y1i), (y2r, y2i)] = y;
+    let (x0s, x1s, x2s) = (x0r + x0i, x1r + x1i, x2r + x2i);
+    let (y0s, y1s, y2s) = (y0r + y0i, y1r + y1i, y2r + y2i);
+
+    // x0 y0 - i x1 y2 - i x2 y1
+    let m0 = (x0r * y0r, x0i * y0i);
+    let m1 = (x1r * y2r, x1i * y2i);
+    let m2 = (x2r * y1r, x2i * y1i);
+    let z0r = (m0.0 - m0.1) + (x1s * y2s - m1.0 - m1.1) + (x2s * y1s - m2.0 - m2.1);
+    let z0i = (x0s * y0s - m0.0 - m0.1) + (-m1.0 + m1.1) + (-m2.0 + m2.1);
+
+    // x0 y1 + x1 y0 - i x2 y2
+    let m0 = (x0r * y1r, x0i * y1i);
+    let m1 = (x1r * y0r, x1i * y0i);
+    let m2 = (x2r * y2r, x2i * y2i);
+    let z1r = (m0.0 - m0.1) + (m1.0 - m1.1) + (x2s * y2s - m2.0 - m2.1);
+    let z1i = (x0s * y1s - m0.0 - m0.1) + (x1s * y0s - m1.0 - m1.1) + (-m2.0 + m2.1);
+
+    // x0 y2 + x1 y1 + x2 y0
+    let m0 = (x0r * y2r, x0i * y2i);
+    let m1 = (x1r * y1r, x1i * y1i);
+    let m2 = (x2r * y0r, x2i * y0i);
+    let z2r = (m0.0 - m0.1) + (m1.0 - m1.1) + (m2.0 - m2.1);
+    let z2i = (x0s * y2s - m0.0 - m0.1) + (x1s * y1s - m1.0 - m1.1) + (x2s * y0s - m2.0 - m2.1);
+
+    [(z0r, z0i), (z1r, z1i), (z2r, z2i)]
+}
+
+#[inline(always)]
+const fn block3(x: [i64; 3], y: [i64; 3]) -> [i64; 3] {
+    let [x0, x1, x2] = x;
+    let [y0, y1, y2] = y;
+    [
+        x0 * y0 - x1 * y2 - x2 * y1,
+        x0 * y1 + x1 * y0 - x2 * y2,
+        x0 * y2 + x1 * y1 + x2 * y0,
+    ]
+}
+
+/// Real 4-point FFT over integers.
+#[inline(always)]
+const fn fft4_real(x: [u64; 4]) -> (i64, (i64, i64), i64) {
+    let (z0, z2) = (x[0] as i64 + x[2] as i64, x[0] as i64 - x[2] as i64);
+    let (z1, z3) = (x[1] as i64 + x[3] as i64, x[1] as i64 - x[3] as i64);
+    (z0 + z1, (z2, -z3), z0 - z1)
+}
+
+/// Real 4-point inverse FFT over integers, without the division by 4.
+#[inline(always)]
+const fn ifft4_real_unreduced(y: (i64, (i64, i64), i64)) -> [u64; 4] {
+    let (z0, z1, z2, z3) = (y.0 + y.2, y.0 - y.2, y.1.0, -y.1.1);
+    [
+        (z0 + z2) as u64,
+        (z1 + z3) as u64,
+        (z0 - z2) as u64,
+        (z1 - z3) as u64,
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fast permutation equals the plain one, round by round.
+    #[test]
+    fn test_fast_rounds() {
+        let plain = |mut state: [F; WIDTH]| {
+            for round in 0..2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS {
+                state.iter_mut().zip(round_constants(round)).for_each(|(x, c)| *x += c);
+                match (HALF_FULL_ROUNDS..HALF_FULL_ROUNDS + PARTIAL_ROUNDS).contains(&round) {
+                    true => state[0] = sbox(state[0]),
+                    false => state.iter_mut().for_each(|x| *x = sbox(*x)),
+                }
+                state = core::array::from_fn(|r| (0..WIDTH).map(|i| mds(r, i) * state[i]).sum());
+            }
+            state
+        };
+        let mut rng = rand_core::OsRng;
+        for _ in 0..1000 {
+            let input = core::array::from_fn(|_| F::random(&mut rng));
+            assert_eq!(permutation(input), plain(input));
+        }
+        // Non-canonical representatives of large elements.
+        let input = core::array::from_fn(|i| F(u64::MAX - i as u64));
+        assert_eq!(permutation(input), plain(input));
+    }
 
     /// Plonky2's test vectors.
     #[test]
