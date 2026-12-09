@@ -55,7 +55,7 @@ use crate::{
 };
 
 /// The number of terms of an inner product per row.
-const INNER_PRODUCT_TERMS: usize = 3;
+const INNER_PRODUCT_TERMS: usize = 10;
 
 /// The coordinate `i` of `x`.
 fn coord(x: E, i: usize) -> F {
@@ -240,7 +240,7 @@ impl PoseidonGoldilocksChip {
         advice: [Column<Advice>; NB_POSEIDON_COLS],
     ) -> PoseidonGoldilocksConfig {
         let copied = horner_column(HORNER_POLYS - 1, HORNER_TERMS - 1, 1) + 1;
-        let copied = copied.max(2 + LINEAR_FACTOR_SLOTS);
+        let copied = copied.max(2 + LINEAR_FACTOR_SLOTS).max(2 + 3 * INNER_PRODUCT_TERMS);
         advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
         let selector = meta.selector();
         meta.create_gate("Poseidon permutation", |meta| {
