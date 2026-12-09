@@ -89,16 +89,20 @@ fn subgroup_point(log_n: u32, pos: usize) -> F {
     root_of_unity(log_n).pow_vartime([bit_reverse(pos, log_n) as u64])
 }
 
-/// The checks of an opening proof, as values that must be zero.
+/// The checks of an opening proof, as values that must be zero and pairs of
+/// values that must be equal.
 #[derive(Clone, Debug, Default)]
 pub struct StirGuard {
     zeros: Vec<AssignedNative<F>>,
+    equal: Vec<(AssignedNative<F>, AssignedNative<F>)>,
 }
 
 impl StirGuard {
-    /// The values that must be zero.
-    pub fn zeros(&self) -> &[AssignedNative<F>] {
-        &self.zeros
+    /// The pairs of values that must be equal, where `zero` is a cell
+    /// constrained to zero.
+    pub fn checks(&self, zero: &AssignedNative<F>) -> Vec<(AssignedNative<F>, AssignedNative<F>)> {
+        let zeros = self.zeros.iter().map(|z| (z.clone(), zero.clone()));
+        zeros.chain(self.equal.iter().cloned()).collect()
     }
 
     /// Asserts that the checks pass.
@@ -107,11 +111,16 @@ impl StirGuard {
         layouter: &mut impl Layouter<F>,
         native: &NativeGadget<F>,
     ) -> Result<(), Error> {
-        (self.zeros.iter()).try_for_each(|z| native.assert_equal_to_fixed(layouter, z, F::ZERO))
+        let zero = native.assign_fixed(layouter, F::ZERO)?;
+        (self.checks(&zero).iter()).try_for_each(|(a, b)| native.assert_equal(layouter, a, b))
     }
 
     fn push_ext(&mut self, x: &AssignedExt<F>) {
         self.zeros.extend(x.0.iter().cloned());
+    }
+
+    fn push_equal_ext(&mut self, x: &AssignedExt<F>, y: &AssignedExt<F>) {
+        self.equal.extend(x.0.iter().cloned().zip(y.0.iter().cloned()));
     }
 }
 
@@ -307,7 +316,7 @@ impl StirChips {
         let (computed, cells) =
             self.poseidon.leaf_root(l, (&zero, &one), values, bits, siblings)?;
         for (a, b) in computed.iter().zip(root) {
-            guard.zeros.push(self.native.sub(l, a, b)?);
+            guard.equal.push((a.clone(), b.clone()));
         }
         Ok(cells)
     }
@@ -554,7 +563,8 @@ impl Quotient {
             }
             pairs.extend(b[k].0.iter().map(|c| (bit.clone(), c.clone())));
         }
-        chips.poseidon.assert_zero_products(l, &pairs)?;
+        let triples: Vec<_> = pairs.into_iter().map(|(a, b)| (a, b, zero.clone())).collect();
+        chips.poseidon.assert_zero_products(l, &triples)?;
 
         let mut product_out = ext_one.clone();
         for (b, rep) in points.iter().zip(&repeated) {
@@ -993,7 +1003,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     // leaf at its point, is that of the DEEP quotient.
                     let point = ext.embed(l, &sampled[j].0)?;
                     let (selected, _) = chips.poseidon.fold(l, &values, &point, first)?;
-                    guard.push_ext(&ext.sub(l, &selected, &sampled[j].1)?);
+                    guard.push_equal_ext(&selected, &sampled[j].1);
                 }
                 if let Some((quotient, powers)) = &quotient {
                     values = quotient.eval_leaf(
@@ -1023,7 +1033,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 None => {
                     for (point, fold) in points.iter().zip(&folds) {
                         let value = chips.eval_coeffs(l, &[&last], point)?.remove(0);
-                        guard.push_ext(&ext.sub(l, &value, fold)?);
+                        guard.push_equal_ext(&value, fold);
                     }
                 }
             }

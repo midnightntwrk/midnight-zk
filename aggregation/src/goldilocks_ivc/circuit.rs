@@ -9,7 +9,7 @@ use midnight_circuits::{
         native::NB_EXTRA_ARITH_FIXED_COLS,
     },
     hash::poseidon_goldilocks::{PoseidonGoldilocksChip, PoseidonGoldilocksConfig},
-    instructions::BinaryInstructions,
+    instructions::{AssignmentInstructions, BinaryInstructions},
     types::{ComposableChip, Instantiable},
     verifier::{
         AssignedVk, InCircuitTranscript, VerifierGadget,
@@ -193,9 +193,11 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
         // If `prev_state` is genesis, the checks of the proof are discarded.
         let is_genesis = ivc.circuit_is_genesis(&native, l, &self.ctx, &prev_state)?;
         let is_not_genesis: AssignedNative<F> = native.not(l, &is_genesis)?.into();
-        let pairs: Vec<_> =
-            guard.zeros().iter().map(|z| (is_not_genesis.clone(), z.clone())).collect();
-        poseidon.assert_zero_products(l, &pairs)?;
+        let zero: AssignedNative<F> = native.assign_fixed(l, F::from(0))?;
+        let triples: Vec<_> = (guard.checks(&zero).into_iter())
+            .map(|(a, b)| (is_not_genesis.clone(), a, b))
+            .collect();
+        poseidon.assert_zero_products(l, &triples)?;
 
         range_check.load(l)
     }

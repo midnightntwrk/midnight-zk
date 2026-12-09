@@ -70,7 +70,7 @@ const HORNER_TERMS: usize = 6;
 const EXT_MUL_SLOTS: usize = 6;
 
 /// The number of products asserted to be zero per row.
-const ZERO_PRODUCTS: usize = 14;
+const ZERO_PRODUCTS: usize = 12;
 
 /// The number of coefficients of a product of linear factors.
 pub const LINEAR_FACTOR_SLOTS: usize = 32;
@@ -409,12 +409,13 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(interpolation, ids)
         });
 
-        // Pairs `(a, b)` such that `a b = 0`.
+        // Triples `(a, b, c)` such that `a (b - c) = 0`.
         let zero_products = meta.selector();
         meta.create_gate("zero products", |meta| {
             let ids = (0..ZERO_PRODUCTS).map(|k| {
-                meta.query_advice(advice[2 * k], Rotation::cur())
-                    * meta.query_advice(advice[2 * k + 1], Rotation::cur())
+                let [a, b, c] =
+                    [0, 1, 2].map(|i| meta.query_advice(advice[3 * k + i], Rotation::cur()));
+                a * (b - c)
             });
             Constraints::with_selector(zero_products, ids.collect::<Vec<_>>())
         });
@@ -904,23 +905,30 @@ impl PoseidonGoldilocksChip {
         )
     }
 
-    /// Asserts that `a b = 0` for every pair `(a, b)` of `pairs`.
+    /// Asserts that `a (b - c) = 0` for every triple `(a, b, c)` of `triples`.
+    #[allow(clippy::type_complexity)]
     pub fn assert_zero_products(
         &self,
         layouter: &mut impl Layouter<F>,
-        pairs: &[(AssignedNative<F>, AssignedNative<F>)],
+        triples: &[(AssignedNative<F>, AssignedNative<F>, AssignedNative<F>)],
     ) -> Result<(), Error> {
         let config = &self.config;
         layouter.assign_region(
             || "zero products",
             |mut region| {
-                for (row, chunk) in pairs.chunks(ZERO_PRODUCTS).enumerate() {
+                for (row, chunk) in triples.chunks(ZERO_PRODUCTS).enumerate() {
                     config.zero_products.enable(&mut region, row)?;
-                    for (k, (a, b)) in chunk.iter().enumerate() {
-                        a.copy_advice(|| "a", &mut region, config.advice[2 * k], row)?;
-                        b.copy_advice(|| "b", &mut region, config.advice[2 * k + 1], row)?;
+                    for (k, (a, b, c)) in chunk.iter().enumerate() {
+                        for (i, cell) in [a, b, c].into_iter().enumerate() {
+                            cell.copy_advice(
+                                || "input",
+                                &mut region,
+                                config.advice[3 * k + i],
+                                row,
+                            )?;
+                        }
                     }
-                    for col in 2 * chunk.len()..2 * ZERO_PRODUCTS {
+                    for col in 3 * chunk.len()..3 * ZERO_PRODUCTS {
                         region.assign_advice(
                             || "pad",
                             config.advice[col],
