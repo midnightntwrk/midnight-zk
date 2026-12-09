@@ -291,23 +291,25 @@ impl StirChips {
         Ok(acc)
     }
 
-    /// Records that `root` is the root of the tree in which the leaf of
-    /// `values` has the path `siblings` at the index of `bits`.
+    /// The cells of `values`, recording that `root` is the root of the tree
+    /// in which their leaf has the path `siblings` at the index of `bits`.
     fn check_path(
         &self,
         l: &mut impl Layouter<F>,
-        values: &[AssignedNative<F>],
+        values: &[Value<F>],
         bits: &[AssignedBit<F>],
         siblings: &[Value<[F; 4]>],
         root: &AssignedDigest,
         guard: &mut StirGuard,
-    ) -> Result<(), Error> {
-        let leaf = self.poseidon.hash_leaf(l, &self.native, values)?;
-        let computed = self.poseidon.merkle_root(l, &leaf, bits, siblings)?;
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        let zero = self.native.assign_fixed(l, F::ZERO)?;
+        let one = self.native.assign_fixed(l, F::ONE)?;
+        let (computed, cells) =
+            self.poseidon.leaf_root(l, (&zero, &one), values, bits, siblings)?;
         for (a, b) in computed.iter().zip(root) {
             guard.zeros.push(self.native.sub(l, a, b)?);
         }
-        Ok(())
+        Ok(cells)
     }
 
     /// The digests of `path`, or `depth` default digests.
@@ -330,14 +332,6 @@ impl StirChips {
     ) -> Result<Vec<AssignedExt<F>>, Error> {
         let zero = self.native.assign_fixed(l, F::ZERO)?;
         self.poseidon.horner(l, &zero, polys, x)
-    }
-
-    fn assign_exts(
-        &self,
-        l: &mut impl Layouter<F>,
-        values: &[E],
-    ) -> Result<Vec<AssignedExt<F>>, Error> {
-        values.iter().map(|v| self.ext.assign(l, Value::known(*v))).collect()
     }
 }
 
@@ -932,10 +926,10 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                         let values: Vec<_> = (0..width)
                             .map(|c| Value::known(o.map_or(F::ZERO, |o| o.values[c])))
                             .collect();
-                        let values = native.assign_many(l, &values)?;
                         let path =
                             StirChips::path_values(o.and_then(|o| o.path.as_ref()), log_n as usize);
-                        chips.check_path(l, &values, b, &path, &commitment.root, &mut guard)?;
+                        let values =
+                            chips.check_path(l, &values, b, &path, &commitment.root, &mut guard)?;
                         rows[j].push(values);
                     }
                 }
@@ -977,7 +971,22 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 let o = opened.get(j);
                 let values: Vec<E> =
                     (0..arity).map(|s| o.map_or(E::ZERO, |o| o.values[s])).collect();
-                let mut values = chips.assign_exts(l, &values)?;
+                let coords: Vec<_> =
+                    values.iter().flat_map(|v| (0..2).map(|i| Value::known(v.coord(i)))).collect();
+                let path = StirChips::path_values(
+                    o.and_then(|o| o.path.as_ref()),
+                    (log_n - LOG_FOLDING) as usize,
+                );
+                let coords = chips.check_path(
+                    l,
+                    &coords,
+                    &b[LOG_FOLDING as usize..],
+                    &path,
+                    &root,
+                    &mut guard,
+                )?;
+                let mut values: Vec<_> =
+                    coords.chunks(2).map(|c| AssignedExt(c.to_vec())).collect();
                 let first = (&firsts[j], &chips.inv_base(l, &firsts[j], &mut guard)?);
                 if i == 0 {
                     // The value at the sampled position, that of the interpolant of the
@@ -986,19 +995,6 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     let (selected, _) = chips.poseidon.fold(l, &values, &point, first)?;
                     guard.push_ext(&ext.sub(l, &selected, &sampled[j].1)?);
                 }
-                let coords: Vec<_> = values.iter().flat_map(|v| v.0.clone()).collect();
-                let path = StirChips::path_values(
-                    o.and_then(|o| o.path.as_ref()),
-                    (log_n - LOG_FOLDING) as usize,
-                );
-                chips.check_path(
-                    l,
-                    &coords,
-                    &b[LOG_FOLDING as usize..],
-                    &path,
-                    &root,
-                    &mut guard,
-                )?;
                 if let Some((quotient, powers)) = &quotient {
                     values = quotient.eval_leaf(
                         l,

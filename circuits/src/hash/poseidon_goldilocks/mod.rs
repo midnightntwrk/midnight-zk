@@ -509,26 +509,45 @@ impl PoseidonGoldilocksChip {
         Ok(output.try_into().unwrap())
     }
 
-    /// The root of the Merkle tree in which `leaf` has the path `siblings`,
-    /// with the children of a node swapped if its bit of `bits` is set, in a
-    /// region of `1 + 2 · bits.len()` rows.
-    pub fn merkle_root(
+    /// The root of the Merkle tree in which the leaf of `values` has the path
+    /// `siblings`, with the children of a node swapped if its bit of `bits` is
+    /// set, and the cells of `values`, in one region: the leaf is hashed as by
+    /// [`Self::hash_leaf`], and every node in 2 rows below the previous one.
+    /// Here `zero` and `one` are cells constrained to those constants.
+    pub fn leaf_root(
         &self,
         layouter: &mut impl Layouter<F>,
-        leaf: &[AssignedNative<F>; 4],
+        (zero, one): (&AssignedNative<F>, &AssignedNative<F>),
+        values: &[Value<F>],
         bits: &[AssignedBit<F>],
         siblings: &[Value<[F; 4]>],
-    ) -> Result<[AssignedNative<F>; 4], Error> {
+    ) -> Result<(AssignedDigest, Vec<AssignedNative<F>>), Error> {
+        assert!(!values.is_empty(), "a leaf holds values");
         let config = &self.config;
         layouter.assign_region(
             || "Merkle path",
             |mut region| {
-                let mut node = leaf.clone();
-                for (i, cell) in leaf.iter().enumerate() {
-                    cell.copy_advice(|| "leaf", &mut region, config.advice[i], 0)?;
+                let mut cells = vec![];
+                let mut state: Vec<AssignedNative<F>> =
+                    (0..WIDTH).map(|i| if i == RATE { one } else { zero }.clone()).collect();
+                let mut offset = 0;
+                for chunk in values.chunks(RATE) {
+                    for (i, v) in chunk.iter().enumerate() {
+                        let cell =
+                            region.assign_advice(|| "value", config.advice[i], offset, || *v)?;
+                        state[i] = AssignedNative::from_cell(cell);
+                        cells.push(state[i].clone());
+                    }
+                    for (i, cell) in state.iter().enumerate().skip(chunk.len()) {
+                        cell.copy_advice(|| "state", &mut region, config.advice[i], offset)?;
+                    }
+                    let input =
+                        Value::<Vec<F>>::from_iter(state.iter().map(|c| c.value().copied()));
+                    state = self.assign_permutation(&mut region, offset, input)?.to_vec();
+                    offset += 2;
                 }
-                for (level, (bit, sibling)) in bits.iter().zip(siblings).enumerate() {
-                    let offset = 1 + 2 * level;
+                let mut node: AssignedDigest = core::array::from_fn(|i| state[i].clone());
+                for (bit, sibling) in bits.iter().zip(siblings) {
                     config.swap.enable(&mut region, offset)?;
                     for i in 0..4 {
                         let v = sibling.map(|s| s[i]);
@@ -562,8 +581,9 @@ impl PoseidonGoldilocksChip {
                     }
                     let output = self.assign_permutation(&mut region, offset, input)?;
                     node = core::array::from_fn(|i| output[i].clone());
+                    offset += 2;
                 }
-                Ok(node)
+                Ok((node, cells))
             },
         )
     }
