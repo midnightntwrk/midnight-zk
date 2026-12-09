@@ -91,6 +91,13 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32, H>
         let log_inv_rate = LOG_BLOWUP + i * (LOG_FOLDING - 1);
         Self::SECURITY_BITS.saturating_sub(POW_BITS).div_ceil(log_inv_rate) as usize
     }
+
+    /// The proof-of-work bits of round `i`, at most `POW_BITS`: the least `b`
+    /// with `num_queries(i) · log(1/ρ_i) + b ≥ SECURITY_BITS`.
+    pub fn pow_bits(i: u32) -> u32 {
+        let log_inv_rate = LOG_BLOWUP + i * (LOG_FOLDING - 1);
+        Self::SECURITY_BITS.saturating_sub(Self::num_queries(i) as u32 * log_inv_rate)
+    }
 }
 
 /// The point at position `pos` of the coset `shift·⟨ω⟩` of size `2^log_n`, in
@@ -409,7 +416,7 @@ where
                 g.iter().try_for_each(|c| transcript.write(c)).map_err(io_err)?;
                 None
             };
-            grind::<F, H, T>(transcript, POW_BITS).map_err(io_err)?;
+            grind::<F, H, T>(transcript, Self::pow_bits(i)).map_err(io_err)?;
 
             let positions = sample_positions::<F, T>(transcript, Self::num_queries(i), log_n);
             let leaves = leaves_of(&positions, LOG_FOLDING);
@@ -500,7 +507,7 @@ where
                 let last = (0..degree).map(|_| transcript.read()).collect::<io::Result<_>>();
                 (None, last.map_err(io_err)?)
             };
-            if !verify_grind::<F, H, T>(transcript, POW_BITS).map_err(io_err)? {
+            if !verify_grind::<F, H, T>(transcript, Self::pow_bits(i)).map_err(io_err)? {
                 return Err(Error::OpeningError);
             }
 

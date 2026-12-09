@@ -894,12 +894,13 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     .collect::<Result<_, _>>()?;
                 (None, last)
             };
-            if POW_BITS > 0 {
+            let pow_bits = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::pow_bits(i);
+            if pow_bits > 0 {
                 let seed = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
                 let nonce = transcript.read::<AssignedNative<F>>(l, native, &())?;
                 let values = [seed.0[0].clone(), seed.0[1].clone(), nonce];
                 let digest = chips.poseidon.hash_leaf(l, native, &values)?;
-                let bits = chips.low_bits(l, &digest[0], POW_BITS)?;
+                let bits = chips.low_bits(l, &digest[0], pow_bits)?;
                 guard.zeros.extend(bits.into_iter().map(AssignedNative::from));
             }
 
