@@ -84,6 +84,10 @@ const FOLD_BETA: usize = 2 << LOG_MAX_FOLDING;
 const FOLD_FIRST_INV: usize = FOLD_BETA + 2;
 const FOLD_FIRST: usize = FOLD_BETA + 3;
 
+/// The number of points of a coset evaluation, at most twice as many
+/// coefficients.
+const COSET_SIZE: usize = 1 << LOG_MAX_FOLDING;
+
 /// The point at position `j` of the subgroup of order `2^log_n`, in
 /// bit-reversed order.
 fn subgroup_point(log_n: u32, j: usize) -> F {
@@ -243,6 +247,7 @@ pub struct PoseidonGoldilocksConfig {
     linear_factor: Selector,
     interpolation: Selector,
     fold: [Selector; LOG_MAX_FOLDING as usize],
+    coset_eval: [Selector; 2],
 }
 
 /// The [Poseidon chip](self).
@@ -424,6 +429,40 @@ impl PoseidonGoldilocksChip {
         // then on the next row the `n / 2` values folded with `β` and the
         // squares of the others, where the `c_j` are the subgroup of order `n`
         // in bit-reversed order.
+        // The coefficients `p_0, p_1, ...` of a polynomial, a point `c` and its
+        // powers `c^2, ..., c^n`, then the coefficients `p_n, p_(n+1), ...` and
+        // the terms `a_t = c^t (p_t + c^n p_(n+t))` on the next row. The values
+        // of the polynomial at the points `c ω_s`, with `ω_s` the `n`-th roots of
+        // unity, are then `Σ_t ω_s^t a_t`, on the row after the terms.
+        let coset_eval = [meta.selector(), meta.selector()];
+        meta.create_gate("coset terms", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let power = |t: usize| cur[2 * COSET_SIZE + t - 1].clone();
+            let mut ids: Vec<_> =
+                (2..=COSET_SIZE).map(|t| power(t) - power(t - 1) * power(1)).collect();
+            for t in 0..COSET_SIZE {
+                ids.extend((0..2).map(|i| {
+                    let a = cur[2 * t + i].clone() + power(COSET_SIZE) * next[2 * t + i].clone();
+                    let a = if t == 0 { a } else { a * power(t) };
+                    next[2 * (COSET_SIZE + t) + i].clone() - a
+                }));
+            }
+            Constraints::with_selector(coset_eval[0], ids)
+        });
+        meta.create_gate("coset sums", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let ids = (0..COSET_SIZE).flat_map(|s| {
+                let w = subgroup_point(LOG_MAX_FOLDING, s);
+                let (cur, next) = (&cur, &next);
+                (0..2).map(move |i| {
+                    let terms = (0..COSET_SIZE)
+                        .map(|t| cur[2 * (COSET_SIZE + t) + i].clone() * w.pow_vartime([t as u64]));
+                    next[2 * s + i].clone() - terms.reduce(|a, b| a + b).unwrap()
+                })
+            });
+            Constraints::with_selector(coset_eval[1], ids.collect::<Vec<_>>())
+        });
+
         let fold = core::array::from_fn(|t| {
             let log_n = t as u32 + 1;
             let selector = meta.selector();
@@ -476,6 +515,7 @@ impl PoseidonGoldilocksChip {
             linear_factor,
             interpolation,
             fold,
+            coset_eval,
         }
     }
 
@@ -650,6 +690,82 @@ impl PoseidonGoldilocksChip {
     /// The gate for products in the extension, on the columns of the chip.
     pub fn ext_mul(&self) -> &ExtMulConfig {
         &self.config.ext_mul
+    }
+
+    /// `Σ_i p[i] x^i` at the points `x = c ω_s`, with `ω_s` the
+    /// [`COSET_SIZE`]-th roots of unity in bit-reversed order, for `p` of at
+    /// most `2 COSET_SIZE` coefficients, where `zero` is a cell constrained to
+    /// zero.
+    pub fn coset_eval(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        zero: &AssignedNative<F>,
+        p: &[AssignedExt<F>],
+        c: &AssignedNative<F>,
+    ) -> Result<Vec<AssignedExt<F>>, Error> {
+        assert!(
+            p.len() <= 2 * COSET_SIZE,
+            "too many coefficients for a coset evaluation"
+        );
+        let config = &self.config;
+        layouter.assign_region(
+            || "coset evaluation",
+            |mut region| {
+                config.coset_eval[0].enable(&mut region, 0)?;
+                config.coset_eval[1].enable(&mut region, 1)?;
+                for j in 0..2 * COSET_SIZE {
+                    for i in 0..2 {
+                        let cell = p.get(j).map_or(zero, |e| &e.0[i]);
+                        let col = config.advice[2 * (j % COSET_SIZE) + i];
+                        cell.copy_advice(|| "p", &mut region, col, j / COSET_SIZE)?;
+                    }
+                }
+                c.copy_advice(|| "c", &mut region, config.advice[2 * COSET_SIZE], 0)?;
+                let c = c.value().copied();
+                for t in 2..=COSET_SIZE {
+                    let v = c.map(|c| c.pow_vartime([t as u64]));
+                    region.assign_advice(
+                        || "c^t",
+                        config.advice[2 * COSET_SIZE + t - 1],
+                        0,
+                        || v,
+                    )?;
+                }
+                let p: Value<Vec<E>> = p.iter().map(|e| e.value()).collect();
+                for t in 0..COSET_SIZE {
+                    let a = p.as_ref().zip(c).map(|(p, c)| {
+                        let at = |j: usize| p.get(j).copied().unwrap_or(E::ZERO);
+                        (at(t) + at(COSET_SIZE + t) * E::from(c.pow_vartime([COSET_SIZE as u64])))
+                            * E::from(c.pow_vartime([t as u64]))
+                    });
+                    for i in 0..2 {
+                        let col = config.advice[2 * (COSET_SIZE + t) + i];
+                        region.assign_advice(|| "a_t", col, 1, || a.map(|a| coord(a, i)))?;
+                    }
+                }
+                (0..COSET_SIZE)
+                    .map(|s| {
+                        let x = c.map(|c| c * subgroup_point(LOG_MAX_FOLDING, s));
+                        let v = p.as_ref().zip(x).map(|(p, x)| {
+                            p.iter().rev().fold(E::ZERO, |acc, a| acc * E::from(x) + a)
+                        });
+                        let cells = (0..2)
+                            .map(|i| {
+                                let col = config.advice[2 * s + i];
+                                let cell = region.assign_advice(
+                                    || "p(x)",
+                                    col,
+                                    2,
+                                    || v.map(|v| coord(v, i)),
+                                )?;
+                                Ok(AssignedNative::from_cell(cell))
+                            })
+                            .collect::<Result<Vec<_>, Error>>()?;
+                        Ok(AssignedExt(cells))
+                    })
+                    .collect()
+            },
+        )
     }
 
     /// `Σ_i p[i] x^i` for every polynomial `p` of `polys`, at most

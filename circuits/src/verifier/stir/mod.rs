@@ -50,7 +50,9 @@ pub use transcript::PoseidonGoldilocksTranscriptGadget;
 
 use crate::{
     field::{AssignedExt, AssignedNative, ExtChip, ExtInstructions, NativeGadget},
-    hash::poseidon_goldilocks::{AssignedDigest, LINEAR_FACTOR_SLOTS, PoseidonGoldilocksChip},
+    hash::poseidon_goldilocks::{
+        AssignedDigest, LINEAR_FACTOR_SLOTS, LOG_MAX_FOLDING, PoseidonGoldilocksChip,
+    },
     instructions::{
         ArithInstructions, AssertionInstructions, AssignmentInstructions, BinaryInstructions,
         ControlFlowInstructions, DecompositionInstructions,
@@ -641,15 +643,30 @@ impl Quotient {
             let multiplied = native.mul(l, &first_power, first, None)?;
             first_power = native.select(l, bit, &multiplied, &first_power)?;
         }
-        (values.iter().enumerate())
-            .map(|(s, value)| {
-                let x = native.mul_by_constant(l, first, consts[s])?;
-                let polys: Vec<_> =
-                    std::iter::once(&self.b).chain(&self.v).map(Vec::as_slice).collect();
-                let mut evals = vec![];
-                for pair in polys.chunks(2) {
-                    evals.extend(chips.eval_coeffs(l, pair, &x)?);
-                }
+        let polys: Vec<_> = std::iter::once(&self.b).chain(&self.v).map(Vec::as_slice).collect();
+        let xs = (consts.iter().map(|c| native.mul_by_constant(l, first, *c)))
+            .collect::<Result<Vec<_>, Error>>()?;
+        let zero = native.assign_fixed(l, F::ZERO)?;
+        // The values of the polynomials, per point.
+        let evals: Vec<Vec<AssignedExt<F>>> = if values.len() == 1 << LOG_MAX_FOLDING
+            && polys.iter().all(|p| p.len() <= 2 << LOG_MAX_FOLDING)
+        {
+            let evals = (polys.iter().map(|p| chips.poseidon.coset_eval(l, &zero, p, first)))
+                .collect::<Result<Vec<_>, Error>>()?;
+            (0..values.len())
+                .map(|s| evals.iter().map(|e| e[s].clone()).collect())
+                .collect()
+        } else {
+            (xs.iter())
+                .map(|x| {
+                    (polys.chunks(2).map(|pair| chips.poseidon.horner(l, &zero, pair, x)))
+                        .collect::<Result<Vec<_>, Error>>()
+                        .map(|e| e.concat())
+                })
+                .collect::<Result<_, Error>>()?
+        };
+        (values.iter().zip(xs).zip(evals).enumerate())
+            .map(|(s, ((value, x), mut evals))| {
                 let b = evals.remove(0);
                 let v = (evals.iter().skip(1))
                     .try_fold(evals[0].clone(), |acc, e| chips.mul(l, &acc, e))?;
