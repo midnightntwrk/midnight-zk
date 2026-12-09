@@ -95,7 +95,6 @@ impl Circuit<F> for MerkleCircuit {
 
     fn configure(meta: &mut ConstraintSystem<F>) -> MerkleConfig {
         let advice = core::array::from_fn(|_| meta.advice_column());
-        let fixed = core::array::from_fn(|_| meta.fixed_column());
         advice.iter().for_each(|c| meta.enable_equality(*c));
         let instance = meta.instance_column();
         meta.enable_equality(instance);
@@ -116,8 +115,9 @@ impl Circuit<F> for MerkleCircuit {
             Constraints::with_selector(swap, ids)
         });
 
+        let poseidon_advice = core::array::from_fn(|_| meta.advice_column());
         MerkleConfig {
-            poseidon: PoseidonGoldilocksChip::configure(meta, advice, fixed),
+            poseidon: PoseidonGoldilocksChip::configure(meta, poseidon_advice),
             advice,
             swap,
             instance,

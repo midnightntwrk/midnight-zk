@@ -14,50 +14,86 @@
 //! A chip for the [Poseidon permutation over
 //! Goldilocks](midnight_curves::goldilocks::poseidon).
 //!
-//! In-circuit, every step takes two rows of 12 advice columns: the state, and
-//! then hints. The next state is on the row that follows. Every S-box input
-//! `u` comes with its cube `c = u^3` as a hint, so that `u^7 = c^2 · u` keeps
-//! the identities of degree 3.
-//!
-//! A full round is a step, whose hints are the cubes of the 12 S-box inputs.
-//! Several partial rounds form a step, as their state is a linear function of
-//! the step input and of the S-box outputs. Their hints are the S-box inputs
-//! after the first one, followed by the cubes of all S-box inputs.
+//! In-circuit, a permutation takes two rows of [`NB_POSEIDON_COLS`] advice
+//! columns, constrained by a single gate of degree 8. The input is on the
+//! first [`WIDTH`] columns of the first row, and the output on the first
+//! [`WIDTH`] columns of the second row. The other cells hold the states after
+//! the full rounds but the last one, the S-box inputs of the partial rounds
+//! but the first one, and the state after the partial rounds. Every other
+//! value is an affine form in the cells and in the S-box outputs `u^7`, of
+//! degree 7.
 
 mod sponge;
+
+use std::ops::{Add, Mul};
 
 use ff::Field;
 pub use midnight_curves::goldilocks::poseidon::{WIDTH, permutation};
 use midnight_curves::goldilocks::{
     Goldilocks as F,
-    poseidon::{HALF_FULL_ROUNDS, mds, round_constants, sbox},
+    poseidon::{HALF_FULL_ROUNDS, PARTIAL_ROUNDS, mds, round_constants},
 };
 use midnight_proofs::{
-    circuit::{AssignedCell, Layouter, Region, Value},
-    plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Expression, Fixed, Selector},
+    circuit::{Layouter, Value},
+    plonk::{Advice, Column, ConstraintSystem, Constraints, Error, Expression, Selector},
     poly::Rotation,
 };
 pub use sponge::{AssignedDigest, PoseidonGoldilocksSponge, RATE};
 
 use crate::field::AssignedNative;
 
-/// The number of partial rounds of every partial step.
-const PARTIAL_STEPS: [usize; 4] = [6, 6, 6, 4];
+/// The number of cells of a permutation, its input and output included.
+const NB_CELLS: usize = WIDTH * (2 * HALF_FULL_ROUNDS + 2) + PARTIAL_ROUNDS - 1;
 
-/// The number of rows of a permutation, its output included.
-pub const PERMUTATION_ROWS: usize = 2 * (2 * HALF_FULL_ROUNDS + PARTIAL_STEPS.len()) + 1;
+/// The number of advice columns of the chip.
+pub const NB_POSEIDON_COLS: usize = WIDTH + (NB_CELLS - 2 * WIDTH).div_ceil(2);
+
+/// The row and column of the `i`-th cell of a permutation. The cells other
+/// than the input and output fill the first row, then the second one.
+fn position(i: usize) -> (usize, usize) {
+    let len = NB_POSEIDON_COLS - WIDTH;
+    match i {
+        i if i < WIDTH => (0, i),
+        i if i >= NB_CELLS - WIDTH => (1, i + WIDTH - NB_CELLS),
+        i => ((i - WIDTH) / len, WIDTH + (i - WIDTH) % len),
+    }
+}
+
+/// A field element or an expression over field elements.
+trait Elem: Clone + Add<Output = Self> + Mul<Output = Self> + Mul<F, Output = Self> {
+    fn constant(c: F) -> Self;
+}
+
+impl Elem for F {
+    fn constant(c: F) -> Self {
+        c
+    }
+}
+
+impl Elem for Expression<F> {
+    fn constant(c: F) -> Self {
+        Expression::Constant(c)
+    }
+}
+
+fn pow7<T: Elem>(x: T) -> T {
+    let x2 = x.clone() * x.clone();
+    let x4 = x2.clone() * x2.clone();
+    x4 * x2 * x
+}
+
+fn linear<T: Elem>(terms: &[(F, &T)]) -> T {
+    let terms = terms.iter().filter(|(c, _)| *c != F::ZERO);
+    terms.map(|(c, x)| (*x).clone() * *c).reduce(Add::add).unwrap()
+}
 
 fn mds_layer<T: Clone>(state: &[T], linear: impl Fn(&[(F, &T)]) -> T) -> Vec<T> {
     let row = |r| linear(&(0..WIDTH).map(|i| (mds(r, i), &state[i])).collect::<Vec<_>>());
     (0..WIDTH).map(row).collect()
 }
 
-fn linear_value(terms: &[(F, &F)]) -> F {
-    terms.iter().map(|(c, x)| *c * *x).sum()
-}
-
 /// An affine form in the step input `s_0, ..., s_11` and the S-box outputs
-/// `p_0, p_1, ...` of a partial step.
+/// `p_0, p_1, ...` of the partial rounds.
 #[derive(Clone, Debug)]
 struct Form {
     coeffs: Vec<F>,
@@ -82,16 +118,22 @@ impl Form {
             constant: terms.iter().map(|(c, f)| *c * f.constant).sum(),
         }
     }
+
+    /// The form at `vars`, which may omit trailing variables of coefficient 0.
+    fn eval<T: Elem>(&self, vars: &[T]) -> T {
+        let terms: Vec<_> = self.coeffs.iter().copied().zip(vars).collect();
+        T::constant(self.constant) + linear(&terms)
+    }
 }
 
-/// The S-box inputs and the output of the partial step of `num` rounds
-/// starting at round `round`, as forms in its input and S-box outputs.
-fn partial_step_forms(round: usize, num: usize) -> (Vec<Form>, Vec<Form>) {
-    let len = WIDTH + num;
+/// The S-box inputs and the output of the partial rounds, as forms in their
+/// input and S-box outputs.
+fn partial_forms() -> (Vec<Form>, Vec<Form>) {
+    let len = WIDTH + PARTIAL_ROUNDS;
     let mut state: Vec<_> = (0..WIDTH).map(|i| Form::var(i, len)).collect();
     let mut inputs = vec![];
-    for j in 0..num {
-        let rc = round_constants(round + j);
+    for j in 0..PARTIAL_ROUNDS {
+        let rc = round_constants(HALF_FULL_ROUNDS + j);
         state.iter_mut().zip(rc).for_each(|(f, c)| f.constant += c);
         inputs.push(state[0].clone());
         state[0] = Form::var(WIDTH + j, len);
@@ -100,14 +142,36 @@ fn partial_step_forms(round: usize, num: usize) -> (Vec<Form>, Vec<Form>) {
     (inputs, state)
 }
 
-/// The columns and selectors of the [Poseidon chip](self).
+/// The full round `round` of `state`, passing every output to `cell`.
+fn full_round<T: Elem>(state: Vec<T>, round: usize, cell: &mut impl FnMut(T) -> T) -> Vec<T> {
+    let rc = round_constants(round);
+    let sboxed: Vec<_> = state.into_iter().zip(rc).map(|(x, c)| pow7(x + T::constant(c))).collect();
+    mds_layer(&sboxed, linear).into_iter().map(cell).collect()
+}
+
+/// Runs the permutation on `input`, passing every value with a cell, in order,
+/// to `cell`, which returns the value to go on with.
+fn run<T: Elem>(input: &[T], mut cell: impl FnMut(T) -> T) {
+    let mut state = input.to_vec();
+    for round in 0..HALF_FULL_ROUNDS {
+        state = full_round(state, round, &mut cell);
+    }
+    let (inputs, outputs) = partial_forms();
+    for (j, form) in inputs.iter().enumerate() {
+        let u = form.eval(&state);
+        state.push(pow7(if j == 0 { u } else { cell(u) }));
+    }
+    state = outputs.iter().map(|form| cell(form.eval(&state))).collect();
+    for round in HALF_FULL_ROUNDS + PARTIAL_ROUNDS..2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS {
+        state = full_round(state, round, &mut cell);
+    }
+}
+
+/// The columns and selector of the [Poseidon chip](self).
 #[derive(Clone, Debug)]
 pub struct PoseidonGoldilocksConfig {
-    advice: [Column<Advice>; WIDTH],
-    fixed: [Column<Fixed>; WIDTH],
-    full: Selector,
-    /// The selector of the partial steps of every distinct number of rounds.
-    partial: Vec<(usize, Selector)>,
+    advice: [Column<Advice>; NB_POSEIDON_COLS],
+    selector: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -122,197 +186,68 @@ impl PoseidonGoldilocksChip {
         PoseidonGoldilocksChip { config }
     }
 
-    /// Configures the chip on `advice`, which must allow equality constraints,
-    /// and `fixed`.
+    /// Configures the chip on `advice`, enabling equality constraints on its
+    /// first [`WIDTH`] columns. The permutations are laid out in parallel to
+    /// the regions of other chips if no other chip uses `advice`.
     pub fn configure(
         meta: &mut ConstraintSystem<F>,
-        advice: [Column<Advice>; WIDTH],
-        fixed: [Column<Fixed>; WIDTH],
+        advice: [Column<Advice>; NB_POSEIDON_COLS],
     ) -> PoseidonGoldilocksConfig {
-        let full = meta.selector();
-        meta.create_gate("Poseidon full round", |meta| {
+        advice[..WIDTH].iter().for_each(|c| meta.enable_equality(*c));
+        let selector = meta.selector();
+        meta.create_gate("Poseidon permutation", |meta| {
+            let cells: Vec<_> = (0..NB_CELLS)
+                .map(|i| {
+                    let (row, col) = position(i);
+                    meta.query_advice(advice[col], Rotation(row as i32))
+                })
+                .collect();
             let mut ids = vec![];
-            let mut sboxed = vec![];
-            for i in 0..WIDTH {
-                let input = meta.query_advice(advice[i], Rotation::cur())
-                    + meta.query_fixed(fixed[i], Rotation::cur());
-                let cube = meta.query_advice(advice[i], Rotation::next());
-                ids.push(cube.clone() - input.clone().square() * input.clone());
-                sboxed.push(cube.square() * input);
-            }
-            for (r, col) in advice.iter().enumerate() {
-                let output = meta.query_advice(*col, Rotation(2));
-                let row = (0..WIDTH).map(|i| sboxed[i].clone() * Expression::Constant(mds(r, i)));
-                ids.push(output - row.reduce(|a, b| a + b).unwrap());
-            }
-            Constraints::with_selector(full, ids)
-        });
-
-        let mut nums = PARTIAL_STEPS.to_vec();
-        nums.sort_unstable();
-        nums.dedup();
-        let partial = nums.into_iter().map(|num| {
-            let selector = meta.selector();
-            let (inputs, outputs) = partial_step_forms(0, num);
-            meta.create_gate("Poseidon partial rounds", |meta| {
-                let s: Vec<_> =
-                    (0..WIDTH).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
-                let [constants_cur, constants_next] =
-                    [0, 1].map(|rot| fixed.map(|col| meta.query_fixed(col, Rotation(rot))));
-                // The S-box inputs, their cubes and the S-box outputs.
-                let mut u = vec![s[0].clone() + constants_next[WIDTH - 1].clone()];
-                u.extend((0..num - 1).map(|j| meta.query_advice(advice[j], Rotation::next())));
-                let c: Vec<_> = (0..num)
-                    .map(|j| meta.query_advice(advice[num - 1 + j], Rotation::next()))
-                    .collect();
-                let p: Vec<_> = (0..num).map(|j| c[j].clone().square() * u[j].clone()).collect();
-                let eval = |form: &Form, constant: Expression<F>| {
-                    let vars = s.iter().chain(&p);
-                    let terms = form.coeffs.iter().zip(vars).map(|(a, v)| v.clone() * *a);
-                    terms.fold(constant, |acc, t| acc + t)
-                };
-
-                let mut ids: Vec<_> =
-                    (0..num).map(|j| c[j].clone() - u[j].clone().square() * u[j].clone()).collect();
-                for j in 1..num {
-                    ids.push(u[j].clone() - eval(&inputs[j], constants_next[j - 1].clone()));
-                }
-                for (r, form) in outputs.iter().enumerate() {
-                    let output = meta.query_advice(advice[r], Rotation(2));
-                    ids.push(output - eval(form, constants_cur[r].clone()));
-                }
-                Constraints::with_selector(selector, ids)
+            let mut next = cells[WIDTH..].iter();
+            run(&cells[..WIDTH], |expr| {
+                let cell = next.next().unwrap().clone();
+                ids.push(cell.clone() - expr);
+                cell
             });
-            (num, selector)
+            Constraints::with_selector(selector, ids)
         });
-
-        PoseidonGoldilocksConfig {
-            advice,
-            fixed,
-            full,
-            partial: partial.collect(),
-        }
+        PoseidonGoldilocksConfig { advice, selector }
     }
 
-    /// Assigns the first `len` values of `values` to row `offset`.
-    fn assign_row(
-        &self,
-        region: &mut Region<'_, F>,
-        values: &Value<Vec<F>>,
-        offset: usize,
-        len: usize,
-    ) -> Result<Vec<AssignedCell<F, F>>, Error> {
-        (0..len)
-            .map(|i| {
-                let value = values.as_ref().map(|v| v[i]);
-                region.assign_advice(|| "state", self.config.advice[i], offset, || value)
-            })
-            .collect()
-    }
-
-    /// The permutation of `input`, in a region of [`PERMUTATION_ROWS`] rows.
+    /// The permutation of `input`, in a region of 2 rows.
     pub fn permute(
         &self,
         layouter: &mut impl Layouter<F>,
         input: &[AssignedNative<F>; WIDTH],
     ) -> Result<[AssignedNative<F>; WIDTH], Error> {
         let config = &self.config;
+        let values = Value::from_iter(input.iter().map(|cell| cell.value().copied()));
+        let values = values.map(|input: Vec<F>| {
+            let mut cells = input.clone();
+            run(&input, |x| {
+                cells.push(x);
+                x
+            });
+            cells
+        });
         layouter.assign_region(
             || "Poseidon permutation",
             |mut region| {
+                config.selector.enable(&mut region, 0)?;
                 for (i, cell) in input.iter().enumerate() {
                     cell.copy_advice(|| "input", &mut region, config.advice[i], 0)?;
                 }
-                let mut state: Value<Vec<F>> =
-                    Value::from_iter(input.iter().map(|cell| cell.value().copied()));
-                let mut round = 0;
-                let mut offset = 0;
                 let mut output = vec![];
-                for step in 0..2 * HALF_FULL_ROUNDS + PARTIAL_STEPS.len() {
-                    let partial =
-                        step.checked_sub(HALF_FULL_ROUNDS).filter(|s| *s < PARTIAL_STEPS.len());
-                    let (hints, next) = match partial {
-                        None => {
-                            let rc = round_constants(round);
-                            config.full.enable(&mut region, offset)?;
-                            for (i, c) in rc.iter().enumerate() {
-                                region.assign_fixed(
-                                    || "rc",
-                                    config.fixed[i],
-                                    offset,
-                                    || Value::known(*c),
-                                )?;
-                            }
-                            round += 1;
-                            let inputs =
-                                state.map(|s| (0..WIDTH).map(|i| s[i] + rc[i]).collect::<Vec<_>>());
-                            let hints = inputs
-                                .clone()
-                                .map(|u| u.iter().map(|u| u.square() * u).collect::<Vec<_>>());
-                            let next = inputs.map(|u| {
-                                let sboxed: Vec<_> = u.into_iter().map(sbox).collect();
-                                mds_layer(&sboxed, linear_value)
-                            });
-                            (hints, next)
-                        }
-                        Some(s) => {
-                            let num = PARTIAL_STEPS[s];
-                            let selector =
-                                config.partial.iter().find(|(n, _)| *n == num).unwrap().1;
-                            selector.enable(&mut region, offset)?;
-                            let (inputs, outputs) = partial_step_forms(round, num);
-                            for (r, form) in outputs.iter().enumerate() {
-                                region.assign_fixed(
-                                    || "constant",
-                                    config.fixed[r],
-                                    offset,
-                                    || Value::known(form.constant),
-                                )?;
-                            }
-                            for (j, form) in inputs.iter().enumerate().skip(1) {
-                                region.assign_fixed(
-                                    || "constant",
-                                    config.fixed[j - 1],
-                                    offset + 1,
-                                    || Value::known(form.constant),
-                                )?;
-                            }
-                            region.assign_fixed(
-                                || "constant",
-                                config.fixed[WIDTH - 1],
-                                offset + 1,
-                                || Value::known(inputs[0].constant),
-                            )?;
-                            let start = round;
-                            round += num;
-                            let values = state.map(|mut s| {
-                                let mut u = vec![];
-                                for j in 0..num {
-                                    let rc = round_constants(start + j);
-                                    s.iter_mut().zip(rc).for_each(|(x, c)| *x += c);
-                                    u.push(s[0]);
-                                    s[0] = sbox(s[0]);
-                                    s = mds_layer(&s, linear_value);
-                                }
-                                let cubes = u.iter().map(|u| u.square() * u);
-                                let hints: Vec<_> = u[1..].iter().copied().chain(cubes).collect();
-                                (hints, s)
-                            });
-                            values.unzip()
-                        }
-                    };
-                    let num_hints = partial.map_or(WIDTH, |s| 2 * PARTIAL_STEPS[s] - 1);
-                    self.assign_row(&mut region, &hints, offset + 1, num_hints)?;
-                    offset += 2;
-                    output = self.assign_row(&mut region, &next, offset, WIDTH)?;
-                    state = next;
+                for i in WIDTH..NB_CELLS {
+                    let (row, col) = position(i);
+                    let value = values.as_ref().map(|v| v[i]);
+                    let cell =
+                        region.assign_advice(|| "cell", config.advice[col], row, || value)?;
+                    if i >= NB_CELLS - WIDTH {
+                        output.push(AssignedNative::from_cell(cell));
+                    }
                 }
-                Ok(output
-                    .into_iter()
-                    .map(AssignedNative::from_cell)
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .unwrap())
+                Ok(output.try_into().unwrap())
             },
         )
     }
@@ -344,14 +279,9 @@ mod tests {
 
         fn configure(meta: &mut ConstraintSystem<F>) -> Self::Config {
             let advice = core::array::from_fn(|_| meta.advice_column());
-            let fixed = core::array::from_fn(|_| meta.fixed_column());
-            advice.iter().for_each(|c| meta.enable_equality(*c));
             let instance = meta.instance_column();
             meta.enable_equality(instance);
-            (
-                PoseidonGoldilocksChip::configure(meta, advice, fixed),
-                instance,
-            )
+            (PoseidonGoldilocksChip::configure(meta, advice), instance)
         }
 
         fn synthesize(
@@ -388,7 +318,7 @@ mod tests {
 
         let mut cs = ConstraintSystem::default();
         TestCircuit::configure(&mut cs);
-        assert!(cs.degree() <= 5);
+        assert_eq!(cs.degree(), 8);
 
         let mut wrong = output;
         wrong[5] += F::ONE;

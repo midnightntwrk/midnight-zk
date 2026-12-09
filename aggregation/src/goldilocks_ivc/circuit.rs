@@ -138,6 +138,7 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
         advice.iter().for_each(|c| meta.enable_equality(*c));
         let fixed: [_; WIDTH] = core::array::from_fn(|_| meta.fixed_column());
         let instances = [meta.instance_column(), meta.instance_column()];
+        let poseidon_advice = core::array::from_fn(|_| meta.advice_column());
         IvcConfig {
             native: NativeChip::configure(
                 meta,
@@ -155,7 +156,7 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
                     RANGE_CHECK_BIT_LEN,
                 ),
             ),
-            poseidon: PoseidonGoldilocksChip::configure(meta, advice, fixed),
+            poseidon: PoseidonGoldilocksChip::configure(meta, poseidon_advice),
         }
     }
 

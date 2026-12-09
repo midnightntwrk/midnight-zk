@@ -1122,11 +1122,8 @@ mod tests {
             advice.iter().for_each(|c| meta.enable_equality(*c));
             let native =
                 NativeGadget::configure_from_scratch(meta, &mut advice, &mut fixed, &instances);
-            let poseidon = PoseidonGoldilocksChip::configure(
-                meta,
-                advice[..WIDTH].try_into().unwrap(),
-                fixed[..WIDTH].try_into().unwrap(),
-            );
+            let poseidon_advice = core::array::from_fn(|_| meta.advice_column());
+            let poseidon = PoseidonGoldilocksChip::configure(meta, poseidon_advice);
             (native, poseidon)
         }
 
