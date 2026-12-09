@@ -1,7 +1,12 @@
 //! The Goldilocks field, of prime order `p = 2^64 - 2^32 + 1`.
 //!
-//! Elements are stored in canonical form, as a `u64` smaller than `p`.
+//! Elements are stored as any `u64` congruent to them, not necessarily smaller
+//! than `p`, and reduced to canonical form only when compared or serialized.
 //! Reduction uses `2^64 = 2^32 - 1 (mod p)` and `2^96 = -1 (mod p)`.
+//!
+//! The arithmetic is ported from Plonky2's `plonky2_field` and `plonky2_util`
+//! crates (<https://github.com/0xPolygonZero/plonky2>), Copyright (c) 2022 The
+//! Plonky2 Authors, licensed under MIT or Apache-2.0.
 
 pub mod poseidon;
 
@@ -27,19 +32,99 @@ const MODULUS: u64 = 0xffff_ffff_0000_0001;
 const EPSILON: u64 = 0xffff_ffff;
 
 /// An element of the Goldilocks field.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Default)]
 pub struct Goldilocks(u64);
 
 impl core::fmt::Debug for Goldilocks {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "0x{:016x}", self.0)
+        write!(f, "0x{:016x}", self.to_canonical_u64())
     }
+}
+
+impl PartialEq for Goldilocks {
+    fn eq(&self, other: &Self) -> bool {
+        self.to_canonical_u64() == other.to_canonical_u64()
+    }
+}
+
+impl Eq for Goldilocks {}
+
+impl PartialOrd for Goldilocks {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Goldilocks {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.to_canonical_u64().cmp(&other.to_canonical_u64())
+    }
+}
+
+impl core::hash::Hash for Goldilocks {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.to_canonical_u64())
+    }
+}
+
+/// Tells the compiler that `p` holds.
+#[inline(always)]
+fn assume(p: bool) {
+    debug_assert!(p);
+    if !p {
+        unsafe { core::hint::unreachable_unchecked() }
+    }
+}
+
+/// A hint to compile the enclosing branch as a branch.
+#[inline(always)]
+fn branch_hint() {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!("", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// `x + y`, possibly not canonical, assuming `x + y < 2^64 + p`.
+#[inline(always)]
+#[cfg(target_arch = "x86_64")]
+unsafe fn add_no_canonicalize_trashing_input(x: u64, y: u64) -> u64 {
+    let res_wrapped: u64;
+    let adjustment: u64;
+    unsafe {
+        core::arch::asm!(
+            "add {0}, {1}",
+            // The carry flag is set iff the addition overflowed, and then
+            // `sbb` sets the low 32 bits of {1} to 1 and zeroes the high ones,
+            // giving EPSILON, or 0 otherwise.
+            "sbb {1:e}, {1:e}",
+            inlateout(reg) x => res_wrapped,
+            inlateout(reg) y => adjustment,
+            options(pure, nomem, nostack),
+        )
+    };
+    assume(x != 0 || (res_wrapped == y && adjustment == 0));
+    assume(y != 0 || (res_wrapped == x && adjustment == 0));
+    res_wrapped + adjustment
+}
+
+/// `x + y`, possibly not canonical, assuming `x + y < 2^64 + p`.
+#[inline(always)]
+#[cfg(not(target_arch = "x86_64"))]
+unsafe fn add_no_canonicalize_trashing_input(x: u64, y: u64) -> u64 {
+    let (res_wrapped, carry) = x.overflowing_add(y);
+    res_wrapped + EPSILON * (carry as u64)
 }
 
 impl Goldilocks {
     /// The canonical representative of `self`, in `[0, p)`.
+    #[inline]
     pub const fn to_canonical_u64(&self) -> u64 {
-        self.0
+        if self.0 >= MODULUS {
+            self.0 - MODULUS
+        } else {
+            self.0
+        }
     }
 
     /// Reduces `x < 2^64` modulo `p`.
@@ -47,45 +132,85 @@ impl Goldilocks {
         Self(if x >= MODULUS { x - MODULUS } else { x })
     }
 
-    /// Reduces `x < 2^128` modulo `p`.
-    const fn reduce128(x: u128) -> Self {
+    /// Reduces `x < 2^128` modulo `p`, possibly not to canonical form.
+    #[inline]
+    fn reduce128(x: u128) -> Self {
         let (x_lo, x_hi) = (x as u64, (x >> 64) as u64);
         let (x_hi_hi, x_hi_lo) = (x_hi >> 32, x_hi & EPSILON);
 
         // x = x_lo + 2^64 x_hi_lo + 2^96 x_hi_hi = x_lo + EPSILON x_hi_lo - x_hi_hi.
         let (mut t0, borrow) = x_lo.overflowing_sub(x_hi_hi);
         if borrow {
-            t0 = t0.wrapping_sub(EPSILON);
+            branch_hint(); // A borrow is exceedingly rare.
+            t0 -= EPSILON; // Cannot underflow.
         }
-        let (t1, carry) = t0.overflowing_add(x_hi_lo * EPSILON);
-        Self::from_u64_reduced(t1.wrapping_add(EPSILON * carry as u64))
+        let t1 = x_hi_lo * EPSILON;
+        Self(unsafe { add_no_canonicalize_trashing_input(t0, t1) })
+    }
+
+    /// Reduces `x_lo + 2^128 x_hi` modulo `p`, possibly not to canonical form,
+    /// assuming it is smaller than `2^160 - 2^128 + 2^96`.
+    #[inline(always)]
+    unsafe fn reduce160(x_lo: u128, x_hi: u32) -> Self {
+        let x_hi = (x_lo >> 96) as u64 + ((x_hi as u64) << 32);
+        let x_mid = (x_lo >> 64) as u32;
+        let x_lo = x_lo as u64;
+        let (mut t0, borrow) = x_lo.overflowing_sub(x_hi);
+        if borrow {
+            branch_hint();
+            t0 -= EPSILON;
+        }
+        let t1 = (x_mid as u64) * EPSILON;
+        Self(unsafe { add_no_canonicalize_trashing_input(t0, t1) })
     }
 
     /// Addition modulo `p`.
-    pub const fn add(&self, rhs: &Self) -> Self {
-        let (sum, carry) = self.0.overflowing_add(rhs.0);
-        if carry {
-            // sum + 2^64 = sum + EPSILON, which is below p as both inputs are.
-            Self(sum + EPSILON)
-        } else {
-            Self::from_u64_reduced(sum)
+    #[inline]
+    pub fn add(&self, rhs: &Self) -> Self {
+        let (sum, over) = self.0.overflowing_add(rhs.0);
+        let (mut sum, over) = sum.overflowing_add((over as u64) * EPSILON);
+        if over {
+            // A double overflow requires both inputs to be above p.
+            assume(self.0 > MODULUS && rhs.0 > MODULUS);
+            branch_hint();
+            sum += EPSILON;
         }
+        Self(sum)
     }
 
     /// Subtraction modulo `p`.
-    pub const fn sub(&self, rhs: &Self) -> Self {
-        let (diff, borrow) = self.0.overflowing_sub(rhs.0);
-        Self(if borrow { diff - EPSILON } else { diff })
+    #[inline]
+    pub fn sub(&self, rhs: &Self) -> Self {
+        let (diff, under) = self.0.overflowing_sub(rhs.0);
+        let (mut diff, under) = diff.overflowing_sub((under as u64) * EPSILON);
+        if under {
+            // A double underflow requires `self < EPSILON - 1` and `rhs > p`.
+            assume(self.0 < EPSILON - 1 && rhs.0 > MODULUS);
+            branch_hint();
+            diff -= EPSILON;
+        }
+        Self(diff)
     }
 
     /// Negation modulo `p`.
-    pub const fn neg(&self) -> Self {
-        Self(if self.0 == 0 { 0 } else { MODULUS - self.0 })
+    #[inline]
+    pub fn neg(&self) -> Self {
+        Self(match self.to_canonical_u64() {
+            0 => 0,
+            x => MODULUS - x,
+        })
     }
 
     /// Multiplication modulo `p`.
-    pub const fn mul(&self, rhs: &Self) -> Self {
+    #[inline]
+    pub fn mul(&self, rhs: &Self) -> Self {
         Self::reduce128(self.0 as u128 * rhs.0 as u128)
+    }
+
+    /// `self^(2^n) · tail`.
+    #[inline(always)]
+    fn exp_acc(self, n: usize, tail: Self) -> Self {
+        (0..n).fold(self, |x, _| x.square()) * tail
     }
 }
 
@@ -107,7 +232,7 @@ impl<T: core::borrow::Borrow<Goldilocks>> Product<T> for Goldilocks {
 
 impl ConstantTimeEq for Goldilocks {
     fn ct_eq(&self, other: &Self) -> Choice {
-        self.0.ct_eq(&other.0)
+        self.to_canonical_u64().ct_eq(&other.to_canonical_u64())
     }
 }
 
@@ -145,8 +270,19 @@ impl Field for Goldilocks {
         self.add(self)
     }
 
+    /// `self^(p - 2)` with 72 multiplications, as in Plonky2 (adapted there
+    /// from Winterfell). `p - 2` is `1^31 0 1^32` in binary.
     fn invert(&self) -> CtOption<Self> {
-        CtOption::new(self.pow_vartime([MODULUS - 2]), !self.is_zero())
+        let x = *self;
+        let t2 = x.square() * x;
+        let t3 = t2.square() * x;
+        let t6 = t3.exp_acc(3, t3);
+        let t12 = t6.exp_acc(6, t6);
+        let t24 = t12.exp_acc(12, t12);
+        let t30 = t24.exp_acc(6, t6);
+        let t31 = t30.square() * x;
+        let t63 = t31.exp_acc(32, t31);
+        CtOption::new(t63.square() * x, !self.is_zero())
     }
 
     fn sqrt_ratio(num: &Self, div: &Self) -> (Choice, Self) {
@@ -178,11 +314,11 @@ impl PrimeField for Goldilocks {
     }
 
     fn to_repr(&self) -> [u8; 8] {
-        self.0.to_le_bytes()
+        self.to_canonical_u64().to_le_bytes()
     }
 
     fn is_odd(&self) -> Choice {
-        Choice::from((self.0 & 1) as u8)
+        Choice::from((self.to_canonical_u64() & 1) as u8)
     }
 }
 
@@ -202,7 +338,7 @@ impl FromUniformBytes<64> for Goldilocks {
 
 impl Legendre for Goldilocks {
     fn legendre(&self) -> i64 {
-        match self.pow_vartime([(MODULUS - 1) / 2]).0 {
+        match self.pow_vartime([(MODULUS - 1) / 2]).to_canonical_u64() {
             0 => 0,
             1 => 1,
             _ => -1,
@@ -256,7 +392,7 @@ const W: Goldilocks = Goldilocks(7);
 
 impl GoldilocksExt2 {
     /// Addition.
-    pub const fn add(&self, rhs: &Self) -> Self {
+    pub fn add(&self, rhs: &Self) -> Self {
         Self {
             c0: self.c0.add(&rhs.c0),
             c1: self.c1.add(&rhs.c1),
@@ -264,7 +400,7 @@ impl GoldilocksExt2 {
     }
 
     /// Subtraction.
-    pub const fn sub(&self, rhs: &Self) -> Self {
+    pub fn sub(&self, rhs: &Self) -> Self {
         Self {
             c0: self.c0.sub(&rhs.c0),
             c1: self.c1.sub(&rhs.c1),
@@ -272,20 +408,31 @@ impl GoldilocksExt2 {
     }
 
     /// Negation.
-    pub const fn neg(&self) -> Self {
+    pub fn neg(&self) -> Self {
         Self {
             c0: self.c0.neg(),
             c1: self.c1.neg(),
         }
     }
 
-    /// Multiplication.
-    pub const fn mul(&self, rhs: &Self) -> Self {
-        let (a0b0, a1b1) = (self.c0.mul(&rhs.c0), self.c1.mul(&rhs.c1));
-        Self {
-            c0: a0b0.add(&W.mul(&a1b1)),
-            c1: self.c0.mul(&rhs.c1).add(&self.c1.mul(&rhs.c0)),
-        }
+    /// Multiplication, with a single reduction per coordinate, as in Plonky2.
+    #[inline]
+    pub fn mul(&self, rhs: &Self) -> Self {
+        const _: () = assert!(W.0 == 7);
+        let (a0, a1) = (self.c0.0 as u128, self.c1.0 as u128);
+        let (b0, b1) = (rhs.c0.0 as u128, rhs.c1.0 as u128);
+
+        // a0 b0 + 7 a1 b1, over 160 bits.
+        let a1b1 = a1 * b1;
+        let (seven, borrow) = (a1b1 << 3).overflowing_sub(a1b1);
+        let hi = (a1b1 >> 125) as u32 - borrow as u32;
+        let (lo, carry) = seven.overflowing_add(a0 * b0);
+        let c0 = unsafe { Goldilocks::reduce160(lo, hi + carry as u32) };
+
+        // a0 b1 + a1 b0, over 129 bits.
+        let (lo, carry) = (a0 * b1).overflowing_add(a1 * b0);
+        let c1 = unsafe { Goldilocks::reduce160(lo, carry as u32) };
+        Self { c0, c1 }
     }
 
     /// The square root of `self`, if any, in variable time.
@@ -486,14 +633,33 @@ mod test {
             EPSILON + 1,
             MODULUS - 2,
             MODULUS - 1,
+            // Non-canonical representatives.
+            MODULUS,
+            MODULUS + 1,
+            u64::MAX - 1,
+            u64::MAX,
         ];
         for &a in &values {
             for &b in &values {
                 let (x, y) = (Goldilocks(a), Goldilocks(b));
                 let (a, b) = (a as u128, b as u128);
-                assert_eq!((x + y).0 as u128, (a + b) % p);
-                assert_eq!((x - y).0 as u128, (a + p - b) % p);
-                assert_eq!((x * y).0 as u128, (a * b) % p);
+                assert_eq!((x + y).to_canonical_u64() as u128, (a + b) % p);
+                assert_eq!((x - y).to_canonical_u64() as u128, (a + 2 * p - b) % p);
+                assert_eq!((-x).to_canonical_u64() as u128, (2 * p - a) % p);
+                assert_eq!(x == y, a % p == b % p);
+                let (u, v) = (
+                    GoldilocksExt2 { c0: x, c1: y },
+                    GoldilocksExt2 { c0: y, c1: x },
+                );
+                assert_eq!(
+                    (u * v).c0.to_canonical_u64() as u128,
+                    (a * b % p + 7 * (b * a % p)) % p
+                );
+                assert_eq!(
+                    (u * v).c1.to_canonical_u64() as u128,
+                    (a * a % p + b * b % p) % p
+                );
+                assert_eq!((x * y).to_canonical_u64() as u128, (a * b) % p);
             }
         }
     }
