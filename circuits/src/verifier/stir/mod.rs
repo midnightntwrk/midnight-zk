@@ -334,6 +334,32 @@ impl StirChips {
             .collect()
     }
 
+    /// The polynomial of coefficients `coeffs` at `x`.
+    fn eval_coeffs(
+        &self,
+        l: &mut impl Layouter<F>,
+        coeffs: &[AssignedExt<F>],
+        x: &AssignedNative<F>,
+    ) -> Result<AssignedExt<F>, Error> {
+        let native = &self.native;
+        let coords = (0..2).map(|i| {
+            let (top, rest) = coeffs.split_last().expect("a polynomial has coefficients");
+            let mut acc = top.0[i].clone();
+            for c in rest.iter().rev() {
+                acc = native.add_and_mul(
+                    l,
+                    (F::ZERO, &acc),
+                    (F::ZERO, x),
+                    (F::ONE, &c.0[i]),
+                    F::ZERO,
+                    F::ONE,
+                )?;
+            }
+            Ok(acc)
+        });
+        Ok(AssignedExt(coords.collect::<Result<_, Error>>()?))
+    }
+
     fn assign_exts(
         &self,
         l: &mut impl Layouter<F>,
@@ -453,15 +479,13 @@ impl<'a> Deep<'a> {
 
 /// The verifier's view of \`f_{i+1}\`, from the values of \`g_i\` at the
 /// out-of-domain point and at the points of the opened leaves, of which the
-/// repeated ones are excluded.
+/// repeated ones are excluded: \`f_{i+1}(x) = (g_i(x) - Ans(x)) / D(x)\` times
+/// the degree correction, where \`D = (X - r_out) V\`, \`V\` vanishes at the
+/// points, and \`Ans\` interpolates the values.
 struct Quotient {
-    r_out: AssignedExt<F>,
-    points: Vec<AssignedNative<F>>,
-    repeated: Vec<AssignedBit<F>>,
-    /// The values at the points, divided by the product of their differences
-    /// with the other points, and zero at the repeated points.
-    weights: Vec<AssignedExt<F>>,
-    weight_out: AssignedExt<F>,
+    /// The coefficients of \`Ans\` and of \`D\`.
+    ans: Vec<AssignedExt<F>>,
+    den: Vec<AssignedExt<F>>,
     r: AssignedExt<F>,
     /// The bits of the number of points plus one, and \`r\` to that power.
     exponent_bits: Vec<AssignedBit<F>>,
@@ -511,6 +535,10 @@ impl Quotient {
             repeated.push(bit);
         }
 
+        let kept = (repeated.iter())
+            .map(|b| native.linear_combination(l, &[(-F::ONE, b.clone().into())], F::ONE))
+            .collect::<Result<Vec<_>, Error>>()?;
+
         // The weights of the points.
         let mut weights = vec![];
         for (j, a) in points.iter().enumerate() {
@@ -526,9 +554,7 @@ impl Quotient {
             let denominator = chips.ext.scale(l, &diff_out, &product)?;
             let inv = chips.inv_ext(l, &denominator, guard)?;
             let weight = ext.mul(l, &folds[j], &inv, None)?;
-            let kept =
-                native.linear_combination(l, &[(-F::ONE, repeated[j].clone().into())], F::ONE)?;
-            weights.push(chips.ext.scale(l, &weight, &kept)?);
+            weights.push(chips.ext.scale(l, &weight, &kept[j])?);
         }
         let mut product_out = ext_one.clone();
         for (b, rep) in points.iter().zip(&repeated) {
@@ -552,93 +578,172 @@ impl Quotient {
             r_power = chips.ext.select(l, bit, &multiplied, &r_power)?;
         }
 
+        // The coefficients of `V`, the product of `X - a` over the kept points.
+        let mut v = vec![one.clone()];
+        for (a, kept) in points.iter().zip(&kept) {
+            // `X - a` if kept, `1` otherwise, is `kept · X + t`.
+            let t = native.add_and_mul(
+                l,
+                (-F::ONE, kept),
+                (F::ZERO, a),
+                (F::ZERO, a),
+                F::ONE,
+                -F::ONE,
+            )?;
+            let mut next = vec![native.mul(l, &t, &v[0], None)?];
+            for m in 1..v.len() {
+                let high = native.mul(l, kept, &v[m - 1], None)?;
+                next.push(native.add_and_mul(
+                    l,
+                    (F::ZERO, &t),
+                    (F::ZERO, &v[m]),
+                    (F::ONE, &high),
+                    F::ZERO,
+                    F::ONE,
+                )?);
+            }
+            next.push(native.mul(l, kept, &v[v.len() - 1], None)?);
+            v = next;
+        }
+
+        // `B = Σ w_j V / (X - a_j)`, by synthetic division, where `w_j` is zero
+        // at the repeated points.
+        let zero: AssignedNative<F> = native.assign_fixed(l, F::ZERO)?;
+        let mut b = vec![vec![zero.clone(), zero]; v.len() - 1];
+        for (a, w) in points.iter().zip(&weights) {
+            let mut q = v[v.len() - 1].clone();
+            for m in (0..v.len() - 1).rev() {
+                for (i, b_i) in b[m].iter_mut().enumerate() {
+                    *b_i = native.add_and_mul(
+                        l,
+                        (F::ZERO, &w.0[i]),
+                        (F::ZERO, &q),
+                        (F::ONE, b_i),
+                        F::ZERO,
+                        F::ONE,
+                    )?;
+                }
+                if m > 0 {
+                    q = native.add_and_mul(
+                        l,
+                        (F::ZERO, a),
+                        (F::ZERO, &q),
+                        (F::ONE, &v[m]),
+                        F::ZERO,
+                        F::ONE,
+                    )?;
+                }
+            }
+        }
+        let b: Vec<_> = b.into_iter().map(AssignedExt).collect();
+
+        // `Ans = B (X - r_out) + weight_out V` and `D = (X - r_out) V`.
+        let neg_r_out = ext.linear_combination(l, &[(-E::ONE, r_out)], E::ZERO)?;
+        let (mut ans, mut den) = (vec![], vec![]);
+        for m in 0..v.len() {
+            let mut terms = vec![(E::ONE, chips.ext.scale(l, &weight_out, &v[m])?)];
+            let mut den_terms = vec![(E::ONE, chips.ext.scale(l, &neg_r_out, &v[m])?)];
+            if m > 0 {
+                terms.push((E::ONE, b[m - 1].clone()));
+                den_terms.push((E::ONE, ext.embed(l, &v[m - 1])?));
+            }
+            if m < b.len() {
+                terms.push((E::ONE, ext.mul(l, &neg_r_out, &b[m], None)?));
+            }
+            ans.push(ext.linear_combination(l, &terms, E::ZERO)?);
+            den.push(ext.linear_combination(l, &den_terms, E::ZERO)?);
+        }
+        den.push(ext.embed(l, &v[v.len() - 1])?);
+
         Ok(Quotient {
-            r_out,
-            points,
-            repeated,
-            weights,
-            weight_out,
+            ans,
+            den,
             r,
             exponent_bits,
             r_power,
         })
     }
 
-    /// `f_{i+1}(x)` for the value `g_i(x)`.
-    fn eval(
+    /// The polynomial of coefficients \`coeffs\` at the points \`first · c_s\`,
+    /// for the constants \`consts\` of order dividing their number \`K\`: from
+    /// \`P(X) = Σ_r X^r P_r(X^K)\`, it is \`Σ_r c_s^r first^r P_r(first^K)\`,
+    /// where \`powers\` are \`first^r\` for \`r ≤ K\`.
+    fn eval_on_coset(
+        l: &mut impl Layouter<F>,
+        chips: &StirChips,
+        coeffs: &[AssignedExt<F>],
+        powers: &[AssignedNative<F>],
+        consts: &[F],
+    ) -> Result<Vec<AssignedExt<F>>, Error> {
+        let arity = consts.len();
+        let parts = (0..arity.min(coeffs.len()))
+            .map(|r| {
+                let chunk: Vec<_> = coeffs.iter().skip(r).step_by(arity).cloned().collect();
+                let part = chips.eval_coeffs(l, &chunk, &powers[arity])?;
+                match r {
+                    0 => Ok(part),
+                    _ => chips.ext.scale(l, &part, &powers[r]),
+                }
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        (consts.iter())
+            .map(|c| {
+                let terms: Vec<_> = (parts.iter().enumerate())
+                    .map(|(r, p)| (E::from(c.pow_vartime([r as u64])), p.clone()))
+                    .collect();
+                chips.ext.linear_combination(l, &terms, E::ZERO)
+            })
+            .collect()
+    }
+
+    /// \`f_{i+1}\` at the points of a leaf of the domain of size \`2^log_n\`,
+    /// whose first point is \`first\`, for the values \`values\` of \`g_i\`
+    /// there.
+    fn eval_leaf(
         &self,
         l: &mut impl Layouter<F>,
         chips: &StirChips,
-        x: &AssignedNative<F>,
-        value: &AssignedExt<F>,
+        first: &AssignedNative<F>,
+        log_n: u32,
+        values: &[AssignedExt<F>],
         guard: &mut StirGuard,
-    ) -> Result<AssignedExt<F>, Error> {
+    ) -> Result<Vec<AssignedExt<F>>, Error> {
         let (native, ext) = (&chips.native, &chips.ext);
-        let one: AssignedNative<F> = native.assign_fixed(l, F::ONE)?;
-
-        // The differences with the points, one at the repeated ones, and the
-        // products of all but one of them.
-        let diffs = (self.points.iter().zip(&self.repeated))
-            .map(|(a, rep)| {
-                let diff = native.sub(l, x, a)?;
-                native.select(l, rep, &one, &diff)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let mut prefixes = vec![one.clone()];
-        for d in &diffs {
-            prefixes.push(native.mul(l, prefixes.last().unwrap(), d, None)?);
+        let consts: Vec<F> = (0..values.len()).map(|s| subgroup_point(log_n, s)).collect();
+        let mut powers = vec![native.assign_fixed(l, F::ONE)?];
+        for _ in 0..values.len() {
+            powers.push(native.mul(l, powers.last().unwrap(), first, None)?);
         }
-        let vanishing = prefixes.pop().unwrap();
-        let mut suffix = one.clone();
-        let mut others = vec![];
-        for (d, prefix) in diffs.iter().zip(&prefixes).rev() {
-            others.push(native.mul(l, prefix, &suffix, None)?);
-            suffix = native.mul(l, &suffix, d, None)?;
-        }
-        others.reverse();
+        let ans = Self::eval_on_coset(l, chips, &self.ans, &powers, &consts)?;
+        let den = Self::eval_on_coset(l, chips, &self.den, &powers, &consts)?;
 
-        // `Σ w_j / (x - a_j)` times the vanishing polynomial of the points.
-        let interpolant = (0..2)
-            .map(|i| {
-                let mut acc = native.assign_fixed(l, F::ZERO)?;
-                for (w, other) in self.weights.iter().zip(&others) {
-                    acc = native.add_and_mul(
-                        l,
-                        (F::ZERO, &w.0[i]),
-                        (F::ZERO, other),
-                        (F::ONE, &acc),
-                        F::ZERO,
-                        F::ONE,
-                    )?;
-                }
-                Ok(acc)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let vanishing_inv = chips.inv_base(l, &vanishing, guard)?;
-        let x_ext = ext.embed(l, x)?;
-        let diff_out = ext.sub(l, &x_ext, &self.r_out)?;
-        let inv_out = chips.inv_ext(l, &diff_out, guard)?;
-        let interpolant = chips.ext.scale(l, &AssignedExt(interpolant), &vanishing_inv)?;
-        let term_out = ext.mul(l, &self.weight_out, &inv_out, None)?;
-        let interpolant = ext.add(l, &interpolant, &term_out)?;
-        let all_inv = chips.ext.scale(l, &inv_out, &vanishing_inv)?;
-        let quotient = ext.mul(l, value, &all_inv, None)?;
-        let quotient = ext.sub(l, &quotient, &interpolant)?;
-
-        // The degree correction `(1 - (r x)^(e + 1)) / (1 - r x)`.
-        let mut x_power = one;
+        // `first^(e + 1)`, then `x^(e + 1)` at every point `x = first · c`.
+        let mut first_power = powers[0].clone();
         for bit in self.exponent_bits.iter().rev() {
-            x_power = native.mul(l, &x_power, &x_power, None)?;
-            let multiplied = native.mul(l, &x_power, x, None)?;
-            x_power = native.select(l, bit, &multiplied, &x_power)?;
+            first_power = native.mul(l, &first_power, &first_power, None)?;
+            let multiplied = native.mul(l, &first_power, first, None)?;
+            first_power = native.select(l, bit, &multiplied, &first_power)?;
         }
-        let rx_power = chips.ext.scale(l, &self.r_power, &x_power)?;
-        let numerator = ext.linear_combination(l, &[(-E::ONE, rx_power)], E::ONE)?;
-        let rx = chips.ext.scale(l, &self.r, x)?;
-        let denominator = ext.linear_combination(l, &[(-E::ONE, rx)], E::ONE)?;
-        let denominator_inv = chips.inv_ext(l, &denominator, guard)?;
-        let correction = ext.mul(l, &numerator, &denominator_inv, None)?;
-        ext.mul(l, &quotient, &correction, None)
+        (values.iter().enumerate())
+            .map(|(s, value)| {
+                let x = native.mul_by_constant(l, first, consts[s])?;
+                let bases: Vec<F> = (0..self.exponent_bits.len())
+                    .map(|t| consts[s].pow_vartime([1u64 << t]))
+                    .collect();
+                let x_power = chips.pow_bits(l, &first_power, &self.exponent_bits, &bases)?;
+
+                // `(g_i(x) - Ans(x)) / D(x)` times `(1 - (r x)^(e + 1)) / (1 - r x)`.
+                let rx_power = chips.ext.scale(l, &self.r_power, &x_power)?;
+                let numerator = ext.linear_combination(l, &[(-E::ONE, rx_power)], E::ONE)?;
+                let rx = chips.ext.scale(l, &self.r, &x)?;
+                let one_minus_rx = ext.linear_combination(l, &[(-E::ONE, rx)], E::ONE)?;
+                let denominator = ext.mul(l, &den[s], &one_minus_rx, None)?;
+                let inv = chips.inv_ext(l, &denominator, guard)?;
+                let diff = ext.sub(l, value, &ans[s])?;
+                let numerator = ext.mul(l, &diff, &numerator, None)?;
+                ext.mul(l, &numerator, &inv, None)
+            })
+            .collect()
     }
 }
 
@@ -958,11 +1063,8 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     &mut guard,
                 )?;
                 if let Some(quotient) = &quotient {
-                    for (s, v) in values.iter_mut().enumerate() {
-                        let c = native.assign_fixed(l, subgroup_point(log_n, s))?;
-                        let x = native.mul(l, &firsts[j], &c, None)?;
-                        *v = quotient.eval(l, chips, &x, v, &mut guard)?;
-                    }
+                    values =
+                        quotient.eval_leaf(l, chips, &firsts[j], log_n, &values, &mut guard)?;
                 }
                 let (fold, point) =
                     self.fold_leaf(l, values, &beta, &firsts[j], log_n, &mut guard)?;
@@ -980,7 +1082,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 }
                 None => {
                     for (point, fold) in points.iter().zip(&folds) {
-                        let value = self.eval_coeffs(l, &last, point)?;
+                        let value = chips.eval_coeffs(l, &last, point)?;
                         guard.push_ext(&ext.sub(l, &value, fold)?);
                     }
                 }
@@ -1029,31 +1131,6 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             log_n -= 1;
         }
         Ok((values.pop().unwrap(), first))
-    }
-
-    /// The polynomial of coefficients `coeffs` at `x`.
-    fn eval_coeffs(
-        &self,
-        l: &mut impl Layouter<F>,
-        coeffs: &[AssignedExt<F>],
-        x: &AssignedNative<F>,
-    ) -> Result<AssignedExt<F>, Error> {
-        let native = &self.chips.native;
-        let coords = (0..2).map(|i| {
-            let mut acc = native.assign_fixed(l, F::ZERO)?;
-            for c in coeffs.iter().rev() {
-                acc = native.add_and_mul(
-                    l,
-                    (F::ZERO, &acc),
-                    (F::ZERO, x),
-                    (F::ONE, &c.0[i]),
-                    F::ZERO,
-                    F::ONE,
-                )?;
-            }
-            Ok(acc)
-        });
-        Ok(AssignedExt(coords.collect::<Result<_, Error>>()?))
     }
 }
 
