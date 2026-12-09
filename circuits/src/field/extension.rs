@@ -14,7 +14,13 @@
 //! Arithmetic over the extension [`WithExtension::Ext`] of the native field,
 //! whose elements are assigned as their coordinates over the native field.
 
-use std::fmt::Debug;
+use std::{
+    fmt::Debug,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use ff::Field;
 use midnight_curves::ff_ext::{ExtensionField, WithExtension};
@@ -46,40 +52,45 @@ impl<F: CircuitField + WithExtension> InnerValue for AssignedExt<F> {
     }
 }
 
-/// A gate for products in `F::Ext` in one row: the coordinates of `a`, of `b`
-/// and of `a · b`.
+/// Gates for products in `F::Ext` in one row: the coordinates of `a`, of `b`
+/// and of `a · b`, on disjoint groups of columns, so that products in turns
+/// over the groups share rows.
 #[derive(Clone, Debug)]
 pub struct ExtMulConfig {
-    advice: Vec<Column<Advice>>,
-    selector: Selector,
+    slots: Vec<(Vec<Column<Advice>>, Selector)>,
 }
 
 impl ExtMulConfig {
-    /// The gate on the first `3 · F::Ext::DEGREE` columns of `advice`, which
-    /// must have equality enabled.
+    /// A gate on every `3 · F::Ext::DEGREE` columns of `advice`, which must
+    /// have equality enabled.
     pub fn configure<F: CircuitField + WithExtension>(
         meta: &mut ConstraintSystem<F>,
         advice: &[Column<Advice>],
     ) -> Self {
         let d = F::Ext::DEGREE;
-        let advice = advice[..3 * d].to_vec();
-        let selector = meta.selector();
         // table[j][l]: the coordinates of `e_j · e_l`.
         let table: Vec<_> = (0..d).map(|j| ExtChip::<F>::scaled_basis(unit::<F>(j))).collect();
-        meta.create_gate("extension product", |meta| {
-            let v: Vec<_> = advice.iter().map(|c| meta.query_advice(*c, Rotation::cur())).collect();
-            let ids = (0..d).map(|i| {
-                (0..d).flat_map(|j| (0..d).map(move |l| (j, l))).fold(
-                    v[2 * d + i].clone(),
-                    |acc, (j, l)| match table[j][l][i] {
-                        c if c == F::ZERO => acc,
-                        c => acc - v[j].clone() * v[d + l].clone() * c,
-                    },
-                )
-            });
-            Constraints::with_selector(selector, ids.collect::<Vec<_>>())
-        });
-        ExtMulConfig { advice, selector }
+        let slots = (advice.chunks_exact(3 * d))
+            .map(|advice| {
+                let selector = meta.selector();
+                meta.create_gate("extension product", |meta| {
+                    let v: Vec<_> =
+                        advice.iter().map(|c| meta.query_advice(*c, Rotation::cur())).collect();
+                    let ids = (0..d).map(|i| {
+                        (0..d).flat_map(|j| (0..d).map(move |l| (j, l))).fold(
+                            v[2 * d + i].clone(),
+                            |acc, (j, l)| match table[j][l][i] {
+                                c if c == F::ZERO => acc,
+                                c => acc - v[j].clone() * v[d + l].clone() * c,
+                            },
+                        )
+                    });
+                    Constraints::with_selector(selector, ids.collect::<Vec<_>>())
+                });
+                (advice.to_vec(), selector)
+            })
+            .collect();
+        ExtMulConfig { slots }
     }
 }
 
@@ -96,6 +107,8 @@ fn unit<F: CircuitField + WithExtension>(j: usize) -> F::Ext {
 pub struct ExtChip<F: CircuitField> {
     native: NativeGadget<F>,
     mul: Option<ExtMulConfig>,
+    /// The number of products so far, which picks the group of the next.
+    products: Arc<AtomicUsize>,
 }
 
 impl<F: CircuitField + WithExtension> ExtChip<F> {
@@ -104,6 +117,7 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
         ExtChip {
             native: native.clone(),
             mul: None,
+            products: Arc::default(),
         }
     }
 
@@ -112,29 +126,32 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
         ExtChip {
             native: native.clone(),
             mul: Some(mul.clone()),
+            products: Arc::default(),
         }
     }
 
     /// The product of `x` and `y` in the gate `config`.
     fn mul_in_gate(
+        &self,
         layouter: &mut impl Layouter<F>,
         config: &ExtMulConfig,
         x: &AssignedExt<F>,
         y: &AssignedExt<F>,
     ) -> Result<AssignedExt<F>, Error> {
         let d = F::Ext::DEGREE;
+        let turn = self.products.fetch_add(1, Ordering::Relaxed);
+        let (advice, selector) = &config.slots[turn % config.slots.len()];
         let product = x.value().zip(y.value()).map(|(x, y)| x * y);
         layouter.assign_region(
             || "extension product",
             |mut region| {
-                config.selector.enable(&mut region, 0)?;
-                for (cell, col) in x.0.iter().chain(&y.0).zip(&config.advice) {
+                selector.enable(&mut region, 0)?;
+                for (cell, col) in x.0.iter().chain(&y.0).zip(advice) {
                     cell.copy_advice(|| "factor", &mut region, *col, 0)?;
                 }
                 let coords = (0..d).map(|i| {
                     let v = product.map(|p| p.coord(i));
-                    let col = config.advice[2 * d + i];
-                    let cell = region.assign_advice(|| "product", col, 0, || v)?;
+                    let cell = region.assign_advice(|| "product", advice[2 * d + i], 0, || v)?;
                     Ok(AssignedNative::from_cell(cell))
                 });
                 Ok(AssignedExt(coords.collect::<Result<_, Error>>()?))
@@ -276,7 +293,7 @@ impl<F: CircuitField + WithExtension> ArithInstructions<F, AssignedExt<F>> for E
             return self.linear_combination(layouter, &[(k * c, x.clone())], F::Ext::ZERO);
         }
         if let (Some(config), None) = (&self.mul, multiplying_constant) {
-            return Self::mul_in_gate(layouter, config, x, y);
+            return self.mul_in_gate(layouter, config, x, y);
         }
         let d = F::Ext::DEGREE;
         // products[i]: the coordinate i of k · e_j · e_l, with j and l.

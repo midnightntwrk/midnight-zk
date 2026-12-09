@@ -66,6 +66,9 @@ fn coord(x: E, i: usize) -> F {
 /// The number of coefficients of a Horner evaluation per row and polynomial.
 const HORNER_TERMS: usize = 6;
 
+/// The number of products in the extension per row.
+const EXT_MUL_SLOTS: usize = 6;
+
 /// The number of products asserted to be zero per row.
 const ZERO_PRODUCTS: usize = 14;
 
@@ -316,7 +319,7 @@ impl PoseidonGoldilocksChip {
             });
             Constraints::with_selector(inner_product, ids.collect::<Vec<_>>())
         });
-        let ext_mul = ExtMulConfig::configure(meta, &advice);
+        let ext_mul = ExtMulConfig::configure(meta, &advice[..EXT_MUL_SLOTS * 6]);
         let x: E = ExtensionField::<F>::from_coords(&[F::ZERO, F::ONE]);
         let w = coord(x.square(), 0);
 
