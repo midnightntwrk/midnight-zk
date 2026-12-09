@@ -65,6 +65,9 @@ fn coord(x: E, i: usize) -> F {
 /// The number of coefficients of a Horner evaluation per row and polynomial.
 const HORNER_TERMS: usize = 6;
 
+/// The number of products asserted to be zero per row.
+const ZERO_PRODUCTS: usize = 14;
+
 /// The number of polynomials of a Horner evaluation.
 const HORNER_POLYS: usize = 2;
 
@@ -209,6 +212,7 @@ pub struct PoseidonGoldilocksConfig {
     ext_mul: ExtMulConfig,
     horner: Selector,
     quotient: Selector,
+    zero_products: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -329,6 +333,16 @@ impl PoseidonGoldilocksChip {
             ];
             Constraints::with_selector(quotient, ids)
         });
+        // Pairs `(a, b)` such that `a b = 0`.
+        let zero_products = meta.selector();
+        meta.create_gate("zero products", |meta| {
+            let ids = (0..ZERO_PRODUCTS).map(|k| {
+                meta.query_advice(advice[2 * k], Rotation::cur())
+                    * meta.query_advice(advice[2 * k + 1], Rotation::cur())
+            });
+            Constraints::with_selector(zero_products, ids.collect::<Vec<_>>())
+        });
+
         PoseidonGoldilocksConfig {
             advice,
             selector,
@@ -337,6 +351,7 @@ impl PoseidonGoldilocksChip {
             ext_mul,
             horner,
             quotient,
+            zero_products,
         }
     }
 
@@ -568,6 +583,36 @@ impl PoseidonGoldilocksChip {
                 };
                 assign(u, 12)?;
                 Ok((assign(f, 16)?, assign(z, 14)?))
+            },
+        )
+    }
+
+    /// Asserts that `a b = 0` for every pair `(a, b)` of `pairs`.
+    pub fn assert_zero_products(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        pairs: &[(AssignedNative<F>, AssignedNative<F>)],
+    ) -> Result<(), Error> {
+        let config = &self.config;
+        layouter.assign_region(
+            || "zero products",
+            |mut region| {
+                for (row, chunk) in pairs.chunks(ZERO_PRODUCTS).enumerate() {
+                    config.zero_products.enable(&mut region, row)?;
+                    for (k, (a, b)) in chunk.iter().enumerate() {
+                        a.copy_advice(|| "a", &mut region, config.advice[2 * k], row)?;
+                        b.copy_advice(|| "b", &mut region, config.advice[2 * k + 1], row)?;
+                    }
+                    for col in 2 * chunk.len()..2 * ZERO_PRODUCTS {
+                        region.assign_advice(
+                            || "pad",
+                            config.advice[col],
+                            row,
+                            || Value::known(F::ZERO),
+                        )?;
+                    }
+                }
+                Ok(())
             },
         )
     }

@@ -9,7 +9,7 @@ use midnight_circuits::{
         native::NB_EXTRA_ARITH_FIXED_COLS,
     },
     hash::poseidon_goldilocks::{PoseidonGoldilocksChip, PoseidonGoldilocksConfig, WIDTH},
-    instructions::{ArithInstructions, AssertionInstructions, BinaryInstructions},
+    instructions::BinaryInstructions,
     types::{ComposableChip, Instantiable},
     verifier::{
         AssignedVk, InCircuitTranscript, VerifierGadget,
@@ -21,7 +21,7 @@ use midnight_proofs::{
     plonk::{Circuit, ConstraintSystem, Error, VerifyingKey},
 };
 
-use super::{F, Ivc, IvcChips, PCS};
+use super::{AssignedNative, F, Ivc, IvcChips, PCS};
 
 /// The number of advice columns of the arithmetic of the native gadget.
 const NB_ARITH_COLS: usize = 5;
@@ -202,11 +202,10 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
 
         // If `prev_state` is genesis, the checks of the proof are discarded.
         let is_genesis = ivc.circuit_is_genesis(&native, l, &self.ctx, &prev_state)?;
-        let is_not_genesis = native.not(l, &is_genesis)?.into();
-        for zero in guard.zeros() {
-            let check = native.mul(l, zero, &is_not_genesis, None)?;
-            native.assert_equal_to_fixed(l, &check, F::from(0))?;
-        }
+        let is_not_genesis: AssignedNative<F> = native.not(l, &is_genesis)?.into();
+        let pairs: Vec<_> =
+            guard.zeros().iter().map(|z| (is_not_genesis.clone(), z.clone())).collect();
+        poseidon.assert_zero_products(l, &pairs)?;
 
         range_check.load(l)
     }
