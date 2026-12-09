@@ -33,7 +33,7 @@ pub type F = midnight_curves::goldilocks::Goldilocks;
 
 /// The commitment scheme of the IVC proofs, which the IVC circuit also
 /// verifies in-circuit.
-pub type PCS<const LOG_BLOWUP: u32> = StirPCS<LOG_BLOWUP, 4, 16, PoseidonGoldilocks>;
+pub type PCS<const LOG_BLOWUP: u32> = StirPCS<LOG_BLOWUP, 4, 20, PoseidonGoldilocks>;
 
 pub mod circuit;
 pub mod prover;
