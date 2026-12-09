@@ -480,11 +480,13 @@ impl Quotient {
         for (j, a) in points.iter().enumerate() {
             let is_repeated = leaves[j].is_some_and(|leaf| leaves[..j].contains(&Some(leaf)));
             let bit: AssignedBit<F> = native.assign(l, Value::known(is_repeated))?;
-            let mut product = one.clone();
-            for b in &points[..j] {
-                let diff = native.sub(l, a, b)?;
-                product = native.mul(l, &product, &diff, None)?;
-            }
+            let product = match j {
+                0 => one.clone(),
+                _ => {
+                    let pad = native.add_constant(l, a, -F::ONE)?;
+                    chips.poseidon.product_of_differences(l, (&one, &pad), a, &points[..j])?
+                }
+            };
             let b: AssignedNative<F> = bit.clone().into();
             guard.zeros.push(native.mul(l, &b, &product, None)?);
             let inv = native.assign(l, product.value().map(|v| v.invert().unwrap_or(F::ZERO)))?;

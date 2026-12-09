@@ -66,6 +66,9 @@ fn coord(x: E, i: usize) -> F {
 /// The number of coefficients of a Horner evaluation per row and polynomial.
 const HORNER_TERMS: usize = 6;
 
+/// The number of differences of a product of differences per row.
+const DIFFERENCES: usize = 30;
+
 /// The number of products in the extension per row.
 const EXT_MUL_SLOTS: usize = 6;
 
@@ -248,6 +251,7 @@ pub struct PoseidonGoldilocksConfig {
     interpolation: Selector,
     fold: [Selector; LOG_MAX_FOLDING as usize],
     coset_eval: [Selector; 2],
+    differences: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -414,6 +418,22 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(interpolation, ids)
         });
 
+        // A point `a`, a product `p` and points `b_k`, then the products
+        // `p Π_{i ≤ k} (a - b_i)` on the next row.
+        let differences = meta.selector();
+        meta.create_gate("differences", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let ids = (0..DIFFERENCES).map(|k| {
+                let previous = if k == 0 {
+                    cur[1].clone()
+                } else {
+                    next[1 + k].clone()
+                };
+                next[2 + k].clone() - previous * (cur[0].clone() - cur[2 + k].clone())
+            });
+            Constraints::with_selector(differences, ids.collect::<Vec<_>>())
+        });
+
         // Triples `(a, b, c)` such that `a (b - c) = 0`.
         let zero_products = meta.selector();
         meta.create_gate("zero products", |meta| {
@@ -516,6 +536,7 @@ impl PoseidonGoldilocksChip {
             interpolation,
             fold,
             coset_eval,
+            differences,
         }
     }
 
@@ -994,6 +1015,44 @@ impl PoseidonGoldilocksChip {
                     out = Some((AssignedExt(cells), assign(x, FOLD_FIRST)?));
                 }
                 Ok(out.expect("at least two values"))
+            },
+        )
+    }
+
+    /// `Π_k (a - b_k)` over the points `b_k` of `points`, where `one` is a cell
+    /// constrained to one and `pad` to `a - 1`.
+    pub fn product_of_differences(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        (one, pad): (&AssignedNative<F>, &AssignedNative<F>),
+        a: &AssignedNative<F>,
+        points: &[AssignedNative<F>],
+    ) -> Result<AssignedNative<F>, Error> {
+        let config = &self.config;
+        layouter.assign_region(
+            || "differences",
+            |mut region| {
+                let mut product = one.clone();
+                for (block, chunk) in points.chunks(DIFFERENCES).enumerate() {
+                    let row = 2 * block;
+                    config.differences.enable(&mut region, row)?;
+                    a.copy_advice(|| "a", &mut region, config.advice[0], row)?;
+                    product.copy_advice(|| "p", &mut region, config.advice[1], row)?;
+                    let mut value = product.value().copied();
+                    for k in 0..DIFFERENCES {
+                        let b = chunk.get(k).unwrap_or(pad);
+                        b.copy_advice(|| "b", &mut region, config.advice[2 + k], row)?;
+                        value = value * a.value().zip(b.value()).map(|(a, b)| *a - b);
+                        let cell = region.assign_advice(
+                            || "p",
+                            config.advice[2 + k],
+                            row + 1,
+                            || value,
+                        )?;
+                        product = AssignedNative::from_cell(cell);
+                    }
+                }
+                Ok(product)
             },
         )
     }
