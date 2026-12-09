@@ -25,6 +25,8 @@
 //! matrices, and the MDS matrix is applied in the frequency domain (adapted
 //! there from Winterfell).
 
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 mod constants;
 
 use constants::{
@@ -139,6 +141,20 @@ pub fn permutation(mut state: [F; WIDTH]) -> [F; WIDTH] {
         HALF_FULL_ROUNDS + PARTIAL_ROUNDS..2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS,
     );
     state
+}
+
+/// The permutation of every state of `states`, 8 of them at once with
+/// AVX-512 when the CPU supports it.
+pub fn permutations(states: &mut [[F; WIDTH]]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        let mut chunks = states.chunks_exact_mut(8);
+        // SAFETY: the CPU supports AVX-512.
+        (&mut chunks).for_each(|chunk| unsafe { avx512::permutation_x8(chunk) });
+        chunks.into_remainder().iter_mut().for_each(|s| *s = permutation(*s));
+        return;
+    }
+    states.iter_mut().for_each(|s| *s = permutation(*s));
 }
 
 /// The circulant part of the MDS matrix times `state`, for elements below
@@ -262,6 +278,20 @@ mod tests {
         // Non-canonical representatives of large elements.
         let input = core::array::from_fn(|i| F(u64::MAX - i as u64));
         assert_eq!(permutation(input), plain(input));
+    }
+
+    /// The batched permutations equal the permutation of every state.
+    #[test]
+    fn test_permutations() {
+        let mut rng = rand_core::OsRng;
+        let mut states: Vec<[F; WIDTH]> =
+            (0..1000).map(|_| core::array::from_fn(|_| F::random(&mut rng))).collect();
+        // Non-reduced elements.
+        states[0] = [F(u64::MAX); WIDTH];
+        states[1] = [F(u64::MAX - 1); WIDTH];
+        let expected: Vec<_> = states.iter().map(|s| permutation(*s)).collect();
+        permutations(&mut states);
+        assert_eq!(states, expected);
     }
 
     /// Plonky2's test vectors.
