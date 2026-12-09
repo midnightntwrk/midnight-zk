@@ -107,14 +107,20 @@ fn eval_with<F: VerifierField>(
     ext_chip.linear_combination(layouter, &terms, constant)
 }
 
+/// A product of an expression: its constant factor and the product of the
+/// others.
+type Product<F> = (
+    <F as midnight_curves::ff_ext::WithExtension>::Ext,
+    Option<<F as VerifierField>::AssignedExt>,
+);
+
 /// The advice, fixed and instance evaluations that expressions refer to.
 struct Evals<'a, F: VerifierField> {
     advice: &'a [F::AssignedExt],
     fixed: &'a [F::AssignedExt],
     instance: &'a [F::AssignedExt],
-    /// The products computed so far, by the identifier of their expression,
-    /// as their constant factor and the product of the others.
-    products: RefCell<HashMap<String, (F::Ext, Option<F::AssignedExt>)>>,
+    /// The products computed so far, by the identifier of their expression.
+    products: RefCell<HashMap<String, Product<F>>>,
 }
 
 /// Adds `coeff * expr` to the linear combination `sum terms + constant`.
