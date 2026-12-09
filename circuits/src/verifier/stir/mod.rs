@@ -29,7 +29,10 @@ mod transcript;
 use std::collections::BTreeMap;
 
 use ff::{Field, PrimeField};
-use midnight_curves::goldilocks::{Goldilocks as F, GoldilocksExt2 as E};
+use midnight_curves::{
+    ff_ext::ExtensionField,
+    goldilocks::{Goldilocks as F, GoldilocksExt2 as E},
+};
 use midnight_proofs::{
     circuit::{Layouter, Value},
     plonk::Error,
@@ -47,10 +50,10 @@ pub use transcript::PoseidonGoldilocksTranscriptGadget;
 
 use crate::{
     field::{AssignedExt, AssignedNative, ExtChip, ExtInstructions, NativeGadget},
-    hash::poseidon_goldilocks::{AssignedDigest, PoseidonGoldilocksChip},
+    hash::poseidon_goldilocks::{AssignedDigest, LINEAR_FACTOR_SLOTS, PoseidonGoldilocksChip},
     instructions::{
-        ArithInstructions, AssertionInstructions, AssignmentInstructions, ControlFlowInstructions,
-        DecompositionInstructions,
+        ArithInstructions, AssertionInstructions, AssignmentInstructions, BinaryInstructions,
+        ControlFlowInstructions, DecompositionInstructions,
     },
     types::{AssignedBit, InnerValue, Instantiable},
     verifier::{
@@ -454,17 +457,19 @@ impl<'a> Deep<'a> {
     }
 }
 
-/// The verifier's view of \`f_{i+1}\`, from the values of \`g_i\` at the
+/// The verifier's view of `f_{i+1}`, from the values of `g_i` at the
 /// out-of-domain point and at the points of the opened leaves, of which the
-/// repeated ones are excluded: \`f_{i+1}(x) = (g_i(x) - Ans(x)) / D(x)\` times
-/// the degree correction, where \`D = (X - r_out) V\`, \`V\` vanishes at the
-/// points, and \`Ans\` interpolates the values.
+/// repeated ones are excluded: `f_{i+1}(x) = (g_i(x) - Ans(x)) / D(x)` times
+/// the degree correction, where `D = (X - r_out) V`, `V` vanishes at the
+/// points, and `Ans = B (X - r_out) + w_out V` interpolates the values.
 struct Quotient {
-    /// The coefficients of \`Ans\` and of \`D\`.
-    ans: Vec<AssignedExt<F>>,
-    den: Vec<AssignedExt<F>>,
+    /// The coefficients of `B`, and of factors of `V`.
+    b: Vec<AssignedExt<F>>,
+    v: Vec<Vec<AssignedExt<F>>>,
+    r_out: AssignedExt<F>,
+    weight_out: AssignedExt<F>,
     r: AssignedExt<F>,
-    /// The bits of the number of points plus one, and \`r\` to that power.
+    /// The bits of the number of points plus one, and `r` to that power.
     exponent_bits: Vec<AssignedBit<F>>,
     r_power: AssignedExt<F>,
 }
@@ -515,24 +520,69 @@ impl Quotient {
         let kept = (repeated.iter())
             .map(|b| native.linear_combination(l, &[(-F::ONE, b.clone().into())], F::ONE))
             .collect::<Result<Vec<_>, Error>>()?;
+        let zero: AssignedNative<F> = native.assign_fixed(l, F::ZERO)?;
 
-        // The weights of the points.
-        let mut weights = vec![];
+        // `V`, the product of `kept · X + t`, which is `X - a` if kept and `1`
+        // otherwise.
+        let factors = (points.iter().zip(&kept))
+            .map(|(a, kept)| {
+                let t = native.add_and_mul(
+                    l,
+                    (-F::ONE, kept),
+                    (F::ZERO, a),
+                    (F::ZERO, a),
+                    F::ONE,
+                    -F::ONE,
+                )?;
+                Ok((kept.clone(), t))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let v = (factors.chunks(LINEAR_FACTOR_SLOTS - 1))
+            .map(|chunk| {
+                let v = chips.poseidon.linear_factors(l, (&zero, &one), chunk)?;
+                Ok(v.into_iter().map(|c| AssignedExt(vec![c, zero.clone()])).collect())
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        // `B`, witnessed, of degree less than the number `m` of kept points,
+        // with `B(a) (a - r_out)` the fold at every kept point `a`.
+        let is_kept: Vec<bool> = (0..points.len())
+            .map(|j| !leaves[j].is_some_and(|leaf| leaves[..j].contains(&Some(leaf))))
+            .collect();
+        let values = Value::<Vec<F>>::from_iter(points.iter().map(|a| a.value().copied()))
+            .zip(Value::<Vec<E>>::from_iter(folds.iter().map(|f| f.value())))
+            .zip(r_out.value());
+        let b_values = values.map(|((a, folds), r_out)| interpolate(&a, &is_kept, &folds, r_out));
+        let b_coords: Vec<_> = (0..points.len() * 2)
+            .map(|t| b_values.as_ref().map(|b| b[t / 2].coord(t % 2)))
+            .collect();
+        let b_coords = native.assign_many(l, &b_coords)?;
+        let b: Vec<_> = b_coords.chunks(2).map(|c| AssignedExt(c.to_vec())).collect();
         for (j, a) in points.iter().enumerate() {
-            let mut product = one.clone();
-            for (k, b) in points.iter().enumerate().filter(|(k, _)| *k != j) {
-                let diff = native.sub(l, a, b)?;
-                let factor = native.select(l, &repeated[k], &one, &diff)?;
-                product = native.mul(l, &product, &factor, None)?;
-            }
-            let product = native.select(l, &repeated[j], &one, &product)?;
-            let a_ext = ext.embed(l, a)?;
-            let diff_out = ext.sub(l, &a_ext, &r_out)?;
-            let denominator = chips.ext.scale(l, &diff_out, &product)?;
-            let inv = chips.inv_ext(l, &denominator, guard)?;
-            let weight = chips.mul(l, &folds[j], &inv)?;
-            weights.push(chips.ext.scale(l, &weight, &kept[j])?);
+            let b_a = chips.eval_coeffs(l, &[&b], a)?.remove(0);
+            chips.poseidon.assert_interpolation(l, (&kept[j], a), &b_a, &r_out, &folds[j])?;
         }
+        // The coefficients of `B` from `m` on are zero: `above[k] = [k ≥ m]`,
+        // monotone, with as many ones as repeated points.
+        let m = is_kept.iter().filter(|k| **k).count();
+        let above = (0..points.len())
+            .map(|k| native.assign(l, Value::known(k >= m)))
+            .collect::<Result<Vec<AssignedBit<F>>, Error>>()?;
+        let terms: Vec<_> = (above.iter().map(|b| (F::ONE, b.clone().into())))
+            .chain(repeated.iter().map(|b| (-F::ONE, b.clone().into())))
+            .collect();
+        let count = native.linear_combination(l, &terms, F::ZERO)?;
+        native.assert_equal_to_fixed(l, &count, F::ZERO)?;
+        let mut pairs = vec![];
+        for (k, bit) in above.iter().enumerate() {
+            let bit: AssignedNative<F> = bit.clone().into();
+            if let Some(next) = above.get(k + 1) {
+                pairs.push((bit.clone(), native.not(l, next)?.into()));
+            }
+            pairs.extend(b[k].0.iter().map(|c| (bit.clone(), c.clone())));
+        }
+        chips.poseidon.assert_zero_products(l, &pairs)?;
+
         let mut product_out = ext_one.clone();
         for (b, rep) in points.iter().zip(&repeated) {
             let b_ext = ext.embed(l, b)?;
@@ -555,94 +605,19 @@ impl Quotient {
             r_power = chips.ext.select(l, bit, &multiplied, &r_power)?;
         }
 
-        // The coefficients of `V`, the product of `X - a` over the kept points.
-        let mut v = vec![one.clone()];
-        for (a, kept) in points.iter().zip(&kept) {
-            // `X - a` if kept, `1` otherwise, is `kept · X + t`.
-            let t = native.add_and_mul(
-                l,
-                (-F::ONE, kept),
-                (F::ZERO, a),
-                (F::ZERO, a),
-                F::ONE,
-                -F::ONE,
-            )?;
-            let mut next = vec![native.mul(l, &t, &v[0], None)?];
-            for m in 1..v.len() {
-                let high = native.mul(l, kept, &v[m - 1], None)?;
-                next.push(native.add_and_mul(
-                    l,
-                    (F::ZERO, &t),
-                    (F::ZERO, &v[m]),
-                    (F::ONE, &high),
-                    F::ZERO,
-                    F::ONE,
-                )?);
-            }
-            next.push(native.mul(l, kept, &v[v.len() - 1], None)?);
-            v = next;
-        }
-
-        // `B = Σ w_j V / (X - a_j)`, by synthetic division, where `w_j` is zero
-        // at the repeated points.
-        let zero: AssignedNative<F> = native.assign_fixed(l, F::ZERO)?;
-        let mut b = vec![vec![zero.clone(), zero]; v.len() - 1];
-        for (a, w) in points.iter().zip(&weights) {
-            let mut q = v[v.len() - 1].clone();
-            for m in (0..v.len() - 1).rev() {
-                for (i, b_i) in b[m].iter_mut().enumerate() {
-                    *b_i = native.add_and_mul(
-                        l,
-                        (F::ZERO, &w.0[i]),
-                        (F::ZERO, &q),
-                        (F::ONE, b_i),
-                        F::ZERO,
-                        F::ONE,
-                    )?;
-                }
-                if m > 0 {
-                    q = native.add_and_mul(
-                        l,
-                        (F::ZERO, a),
-                        (F::ZERO, &q),
-                        (F::ONE, &v[m]),
-                        F::ZERO,
-                        F::ONE,
-                    )?;
-                }
-            }
-        }
-        let b: Vec<_> = b.into_iter().map(AssignedExt).collect();
-
-        // `Ans = B (X - r_out) + weight_out V` and `D = (X - r_out) V`.
-        let neg_r_out = ext.linear_combination(l, &[(-E::ONE, r_out)], E::ZERO)?;
-        let (mut ans, mut den) = (vec![], vec![]);
-        for m in 0..v.len() {
-            let mut terms = vec![(E::ONE, chips.ext.scale(l, &weight_out, &v[m])?)];
-            let mut den_terms = vec![(E::ONE, chips.ext.scale(l, &neg_r_out, &v[m])?)];
-            if m > 0 {
-                terms.push((E::ONE, b[m - 1].clone()));
-                den_terms.push((E::ONE, ext.embed(l, &v[m - 1])?));
-            }
-            if m < b.len() {
-                terms.push((E::ONE, chips.mul(l, &neg_r_out, &b[m])?));
-            }
-            ans.push(ext.linear_combination(l, &terms, E::ZERO)?);
-            den.push(ext.linear_combination(l, &den_terms, E::ZERO)?);
-        }
-        den.push(ext.embed(l, &v[v.len() - 1])?);
-
         Ok(Quotient {
-            ans,
-            den,
+            b,
+            v,
+            r_out,
+            weight_out,
             r,
             exponent_bits,
             r_power,
         })
     }
 
-    /// \`f_{i+1}\` at the points of a leaf of the domain of size \`2^log_n\`,
-    /// whose first point is \`first\`, for the values \`values\` of \`g_i\`
+    /// `f_{i+1}` at the points of a leaf of the domain of size `2^log_n`,
+    /// whose first point is `first`, for the values `values` of `g_i`
     /// there.
     fn eval_leaf(
         &self,
@@ -670,16 +645,23 @@ impl Quotient {
                     .map(|t| consts[s].pow_vartime([1u64 << t]))
                     .collect();
                 let x_power = chips.pow_bits(l, &first_power, &self.exponent_bits, &bases)?;
-                let [ans, den] =
-                    <[_; 2]>::try_from(chips.eval_coeffs(l, &[&self.ans, &self.den], &x)?)
-                        .expect("two evaluations");
+                let polys: Vec<_> =
+                    std::iter::once(&self.b).chain(&self.v).map(Vec::as_slice).collect();
+                let mut evals = vec![];
+                for pair in polys.chunks(2) {
+                    evals.extend(chips.eval_coeffs(l, pair, &x)?);
+                }
+                let b = evals.remove(0);
+                let v = (evals.iter().skip(1))
+                    .try_fold(evals[0].clone(), |acc, e| chips.mul(l, &acc, e))?;
 
                 // `(g_i(x) - Ans(x)) / D(x)` times `(1 - (r x)^(e + 1)) / (1 - r x)`.
                 let (f, z) = chips.poseidon.quotient_point(
                     l,
                     (&x, &x_power),
                     (&self.r, &self.r_power),
-                    (&den, &ans),
+                    (&self.r_out, &self.weight_out),
+                    (&b, &v),
                     value,
                 )?;
                 guard.push_ext(&z);
@@ -687,6 +669,28 @@ impl Quotient {
             })
             .collect()
     }
+}
+
+/// The coefficients, `points.len()` of them, of the polynomial of least
+/// degree that is `folds[j] / (points[j] - r_out)` at every kept point.
+fn interpolate(points: &[F], kept: &[bool], folds: &[E], r_out: E) -> Vec<E> {
+    let mut b = vec![E::ZERO; points.len()];
+    for (j, a) in points.iter().enumerate().filter(|(j, _)| kept[*j]) {
+        // `Π_k (X - a_k) / (a - a_k)` over the other kept points.
+        let mut basis = vec![F::ONE];
+        let mut denominator = F::ONE;
+        for (_, a_k) in points.iter().enumerate().filter(|(k, _)| kept[*k] && *k != j) {
+            basis.insert(0, F::ZERO);
+            for m in 0..basis.len() - 1 {
+                basis[m] = basis[m] - *a_k * basis[m + 1];
+            }
+            denominator *= *a - a_k;
+        }
+        let scale = folds[j] * (E::from(*a) - r_out).invert().unwrap_or(E::ZERO);
+        let scale = scale * E::from(denominator.invert().unwrap_or(F::ZERO));
+        b.iter_mut().zip(&basis).for_each(|(b, c)| *b += scale * E::from(*c));
+    }
+    b
 }
 
 /// The opening of a leaf at a sampled position: the position's bits, and the

@@ -68,6 +68,9 @@ const HORNER_TERMS: usize = 6;
 /// The number of products asserted to be zero per row.
 const ZERO_PRODUCTS: usize = 14;
 
+/// The number of coefficients of a product of linear factors.
+pub const LINEAR_FACTOR_SLOTS: usize = 32;
+
 /// The number of polynomials of a Horner evaluation.
 const HORNER_POLYS: usize = 2;
 
@@ -213,6 +216,8 @@ pub struct PoseidonGoldilocksConfig {
     horner: Selector,
     quotient: Selector,
     zero_products: Selector,
+    linear_factor: Selector,
+    interpolation: Selector,
 }
 
 /// The [Poseidon chip](self).
@@ -235,6 +240,7 @@ impl PoseidonGoldilocksChip {
         advice: [Column<Advice>; NB_POSEIDON_COLS],
     ) -> PoseidonGoldilocksConfig {
         let copied = horner_column(HORNER_POLYS - 1, HORNER_TERMS - 1, 1) + 1;
+        let copied = copied.max(2 + LINEAR_FACTOR_SLOTS);
         advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
         let selector = meta.selector();
         meta.create_gate("Poseidon permutation", |meta| {
@@ -301,38 +307,76 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(horner, ids.collect::<Vec<_>>())
         });
 
-        // Points `x` and `y`, then `r`, `s`, `d`, `a`, `v`, `u`, `z` and `f`
-        // in the extension, such that `z = u d (1 - r x) - 1` and
-        // `f = (v - a) (1 - s y) u`.
+        // Points `x` and `y`, then `r`, `s`, `o`, `w`, `b`, `v`, `g`, `u`, `z`
+        // and `f` in the extension, such that, for `d = (x - o) v` and
+        // `a = b (x - o) + w v`, `z = u d (1 - r x) - 1` and
+        // `f = (g - a) (1 - s y) u`.
         let quotient = meta.selector();
         meta.create_gate("quotient point", |meta| {
             let c: Vec<_> =
-                (0..18).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
+                (0..22).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
             let ext = |i: usize| [c[i].clone(), c[i + 1].clone()];
+            let one = || Expression::Constant(F::ONE);
             let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
                 [
                     a[0].clone() * b[0].clone() + a[1].clone() * b[1].clone() * w,
                     a[0].clone() * b[1].clone() + a[1].clone() * b[0].clone(),
                 ]
             };
+            let add = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
+                [a[0].clone() + b[0].clone(), a[1].clone() + b[1].clone()]
+            };
             let one_minus = |a: [Expression<F>; 2], t: &Expression<F>| {
                 [
-                    Expression::Constant(F::ONE) - a[0].clone() * t.clone(),
+                    one() - a[0].clone() * t.clone(),
                     -(a[1].clone() * t.clone()),
                 ]
             };
-            let [r, s, d, a, v, u, z, f] = [2, 4, 6, 8, 10, 12, 14, 16].map(ext);
+            let [r, s, o, w_out, b, v, g, u, z, f] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20].map(ext);
+            let x_minus_o = [c[0].clone() - o[0].clone(), -o[1].clone()];
+            let d = mul(x_minus_o.clone(), v.clone());
+            let a = add(mul(b, x_minus_o), mul(w_out, v));
             let product = mul(u.clone(), mul(d, one_minus(r, &c[0])));
-            let diff = [v[0].clone() - a[0].clone(), v[1].clone() - a[1].clone()];
+            let diff = [g[0].clone() - a[0].clone(), g[1].clone() - a[1].clone()];
             let fraction = mul(mul(diff, one_minus(s, &c[1])), u);
             let ids = vec![
-                z[0].clone() - product[0].clone() + Expression::Constant(F::ONE),
+                z[0].clone() - product[0].clone() + one(),
                 z[1].clone() - product[1].clone(),
                 f[0].clone() - fraction[0].clone(),
                 f[1].clone() - fraction[1].clone(),
             ];
             Constraints::with_selector(quotient, ids)
         });
+
+        // Factors `c` and `t`, and coefficients `v_m`, then the coefficients
+        // of `(c X + t) Σ v_m X^m` on the next row.
+        let linear_factor = meta.selector();
+        meta.create_gate("linear factor", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let ids = (0..LINEAR_FACTOR_SLOTS).map(|m| {
+                let high = match m {
+                    0 => Expression::Constant(F::ZERO),
+                    _ => cur[0].clone() * cur[1 + m].clone(),
+                };
+                next[2 + m].clone() - cur[1].clone() * cur[2 + m].clone() - high
+            });
+            Constraints::with_selector(linear_factor, ids.collect::<Vec<_>>())
+        });
+
+        // A bit `k`, a point `x`, and `b`, `o` and `g` in the extension, such
+        // that `k (b (x - o) - g) = 0`.
+        let interpolation = meta.selector();
+        meta.create_gate("interpolation", |meta| {
+            let c: Vec<_> = (0..8).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
+            let (x0, x1) = (c[1].clone() - c[4].clone(), -c[5].clone());
+            let ids = vec![
+                c[0].clone()
+                    * (c[2].clone() * x0.clone() + c[3].clone() * x1.clone() * w - c[6].clone()),
+                c[0].clone() * (c[2].clone() * x1 + c[3].clone() * x0 - c[7].clone()),
+            ];
+            Constraints::with_selector(interpolation, ids)
+        });
+
         // Pairs `(a, b)` such that `a b = 0`.
         let zero_products = meta.selector();
         meta.create_gate("zero products", |meta| {
@@ -352,6 +396,8 @@ impl PoseidonGoldilocksChip {
             horner,
             quotient,
             zero_products,
+            linear_factor,
+            interpolation,
         }
     }
 
@@ -503,6 +549,7 @@ impl PoseidonGoldilocksChip {
         // multiple of the coefficients per row.
         let len = polys.iter().map(|p| p.len()).max().unwrap_or(0).next_multiple_of(HORNER_TERMS);
         let zero_ext = AssignedExt(vec![zero.clone(), zero.clone()]);
+        let count = polys.len();
         let polys: Vec<Vec<_>> = (0..HORNER_POLYS)
             .map(|p| {
                 let coeffs = polys.get(p).copied().unwrap_or(&[]);
@@ -540,34 +587,40 @@ impl PoseidonGoldilocksChip {
                         *acc = AssignedExt(coords.collect::<Result<_, Error>>()?);
                     }
                 }
-                Ok(accs[..polys.len()].to_vec())
+                Ok(accs[..count].to_vec())
             },
         )
     }
 
-    /// `(f, z)` for `f = (v - a) (1 - s y) / (d (1 - r x))`, which is
-    /// well-defined if `z` is zero.
+    /// `(f, z)` for `f = (g - a) (1 - s y) / (d (1 - r x))`, which is
+    /// well-defined if `z` is zero, where `d = (x - o) v` and
+    /// `a = b (x - o) + w v`.
+    #[allow(clippy::too_many_arguments)]
     pub fn quotient_point(
         &self,
         layouter: &mut impl Layouter<F>,
         (x, y): (&AssignedNative<F>, &AssignedNative<F>),
         (r, s): (&AssignedExt<F>, &AssignedExt<F>),
-        (d, a): (&AssignedExt<F>, &AssignedExt<F>),
-        v: &AssignedExt<F>,
+        (o, w): (&AssignedExt<F>, &AssignedExt<F>),
+        (b, v): (&AssignedExt<F>, &AssignedExt<F>),
+        g: &AssignedExt<F>,
     ) -> Result<(AssignedExt<F>, AssignedExt<F>), Error> {
         let config = &self.config;
         let one_minus = |r: Value<E>, x: Value<F>| r.zip(x).map(|(r, x)| E::ONE - r * E::from(x));
-        let denominator = d.value() * one_minus(r.value(), x.value().copied());
+        let x_minus_o = x.value().zip(o.value()).map(|(x, o)| E::from(*x) - o);
+        let d = x_minus_o * v.value();
+        let a = b.value() * x_minus_o + w.value() * v.value();
+        let denominator = d * one_minus(r.value(), x.value().copied());
         let u = denominator.map(|d| d.invert().unwrap_or(E::ZERO));
         let z = (denominator * u).map(|p| p - E::ONE);
-        let f = (v.value() - a.value()) * one_minus(s.value(), y.value().copied()) * u;
+        let f = (g.value() - a) * one_minus(s.value(), y.value().copied()) * u;
         layouter.assign_region(
             || "quotient point",
             |mut region| {
                 config.quotient.enable(&mut region, 0)?;
                 x.copy_advice(|| "x", &mut region, config.advice[0], 0)?;
                 y.copy_advice(|| "y", &mut region, config.advice[1], 0)?;
-                for (k, e) in [r, s, d, a, v].into_iter().enumerate() {
+                for (k, e) in [r, s, o, w, b, v, g].into_iter().enumerate() {
                     for (i, cell) in e.0.iter().enumerate() {
                         cell.copy_advice(|| "input", &mut region, config.advice[2 + 2 * k + i], 0)?;
                     }
@@ -581,8 +634,80 @@ impl PoseidonGoldilocksChip {
                     });
                     Ok::<_, Error>(AssignedExt(coords.collect::<Result<_, Error>>()?))
                 };
-                assign(u, 12)?;
-                Ok((assign(f, 16)?, assign(z, 14)?))
+                assign(u, 16)?;
+                Ok((assign(f, 20)?, assign(z, 18)?))
+            },
+        )
+    }
+
+    /// The coefficients of `Π_j (c_j X + t_j)` over the pairs `(c_j, t_j)` of
+    /// `factors`, at most [`LINEAR_FACTOR_SLOTS`] of them.
+    pub fn linear_factors(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        (zero, one): (&AssignedNative<F>, &AssignedNative<F>),
+        factors: &[(AssignedNative<F>, AssignedNative<F>)],
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        assert!(
+            factors.len() < LINEAR_FACTOR_SLOTS,
+            "too many linear factors"
+        );
+        let config = &self.config;
+        layouter.assign_region(
+            || "linear factors",
+            |mut region| {
+                let mut v: Vec<AssignedNative<F>> = (0..LINEAR_FACTOR_SLOTS)
+                    .map(|m| {
+                        let cell = if m == 0 { one } else { zero };
+                        cell.copy_advice(|| "v", &mut region, config.advice[2 + m], 0)
+                    })
+                    .collect::<Result<_, Error>>()?;
+                for (row, (c, t)) in factors.iter().enumerate() {
+                    config.linear_factor.enable(&mut region, row)?;
+                    c.copy_advice(|| "c", &mut region, config.advice[0], row)?;
+                    t.copy_advice(|| "t", &mut region, config.advice[1], row)?;
+                    v = (0..LINEAR_FACTOR_SLOTS)
+                        .map(|m| {
+                            let high = match m {
+                                0 => Value::known(F::ZERO),
+                                _ => c.value().zip(v[m - 1].value()).map(|(c, v)| *c * v),
+                            };
+                            let value = t.value().zip(v[m].value()).map(|(t, v)| *t * v) + high;
+                            let col = config.advice[2 + m];
+                            Ok(AssignedNative::from_cell(region.assign_advice(
+                                || "v",
+                                col,
+                                row + 1,
+                                || value,
+                            )?))
+                        })
+                        .collect::<Result<_, Error>>()?;
+                }
+                v.truncate(factors.len() + 1);
+                Ok(v)
+            },
+        )
+    }
+
+    /// Asserts `k (b (x - o) - g) = 0`.
+    pub fn assert_interpolation(
+        &self,
+        layouter: &mut impl Layouter<F>,
+        (k, x): (&AssignedNative<F>, &AssignedNative<F>),
+        b: &AssignedExt<F>,
+        o: &AssignedExt<F>,
+        g: &AssignedExt<F>,
+    ) -> Result<(), Error> {
+        let config = &self.config;
+        layouter.assign_region(
+            || "interpolation",
+            |mut region| {
+                config.interpolation.enable(&mut region, 0)?;
+                let cells = [k, x].into_iter().chain([b, o, g].into_iter().flat_map(|e| &e.0));
+                for (col, cell) in cells.enumerate() {
+                    cell.copy_advice(|| "input", &mut region, config.advice[col], 0)?;
+                }
+                Ok(())
             },
         )
     }
