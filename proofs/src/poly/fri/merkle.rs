@@ -174,15 +174,17 @@ impl MerkleTree {
         siblings.collect()
     }
 
-    /// The digests that, with the leaves at `indices`, determine the root:
-    /// level by level from the leaves up, the siblings that are not computed
-    /// from the leaves, in increasing order.
+    /// The digests that, with the leaves at `indices`, determine the cap of
+    /// `2^log_cap` nodes, and so the root: level by level from the leaves up
+    /// to the cap, the siblings that are not computed from the leaves, then
+    /// the nodes of the cap that are not, all in increasing order.
     ///
     /// The indices must be distinct and increasing.
-    pub fn multi_path(&self, indices: &[usize]) -> Vec<Digest> {
+    pub fn multi_path(&self, indices: &[usize], log_cap: u32) -> Vec<Digest> {
         let mut proof = vec![];
         let mut known = indices.to_vec();
-        for layer in &self.layers[..self.layers.len() - 1] {
+        let cap = self.layers.len() - 1 - log_cap as usize;
+        for layer in &self.layers[..cap] {
             let mut i = 0;
             let mut parents = vec![];
             while i < known.len() {
@@ -197,19 +199,23 @@ impl MerkleTree {
             }
             known = parents;
         }
+        let cap = self.layers[cap].iter().enumerate();
+        proof.extend(cap.filter(|(i, _)| known.binary_search(i).is_err()).map(|(_, d)| *d));
         proof
     }
 }
 
 /// The root determined by `leaves`, the digests of distinct increasing
-/// indices of a tree of depth `depth`, and the siblings of
-/// [`MerkleTree::multi_path`] given by `sibling`, with the full path of every
-/// leaf. `None` if the indices are not increasing or a sibling is missing.
+/// indices of a tree of depth `depth`, and the digests of
+/// [`MerkleTree::multi_path`] with a cap of `2^log_cap` nodes given by
+/// `sibling`, with the path of every leaf up to the cap, and the cap. `None`
+/// if the indices are not increasing or a digest is missing.
 pub fn expand_multi_path<F, H: MerkleHash<F>>(
     depth: u32,
+    log_cap: u32,
     leaves: &[(usize, Digest)],
     mut sibling: impl FnMut() -> Option<Digest>,
-) -> Option<(Digest, Vec<Vec<Digest>>)> {
+) -> Option<(Digest, Vec<Vec<Digest>>, Vec<Digest>)> {
     if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
         return None;
     }
@@ -217,7 +223,7 @@ pub fn expand_multi_path<F, H: MerkleHash<F>>(
     // Every node with the leaves below it.
     let mut nodes: Vec<_> =
         leaves.iter().enumerate().map(|(j, (i, d))| (*i, *d, vec![j])).collect();
-    for _ in 0..depth {
+    for _ in log_cap..depth {
         let mut parents = Vec::with_capacity(nodes.len());
         let mut children = Vec::with_capacity(2 * nodes.len());
         let mut it = nodes.into_iter().peekable();
@@ -245,21 +251,33 @@ pub fn expand_multi_path<F, H: MerkleHash<F>>(
         let digests = H::hash_nodes(&children);
         nodes = parents.into_iter().zip(digests).map(|((i, below), d)| (i, d, below)).collect();
     }
-    match nodes.as_slice() {
-        [(0, root, _)] => Some((*root, paths)),
-        _ => None,
+    let mut nodes = nodes.into_iter().peekable();
+    let cap: Vec<Digest> = (0..1 << log_cap)
+        .map(|i| match nodes.next_if(|(j, ..)| *j == i) {
+            Some((_, d, _)) => Some(d),
+            None => sibling(),
+        })
+        .collect::<Option<_>>()?;
+    if nodes.next().is_some() {
+        return None;
     }
+    let mut layer = cap.clone();
+    while layer.len() > 1 {
+        layer = H::hash_nodes(&layer);
+    }
+    Some((layer[0], paths, cap))
 }
 
-/// Whether `leaves` and the siblings given by `sibling` determine `root`, as
+/// Whether `leaves` and the digests given by `sibling` determine `root`, as
 /// in [`expand_multi_path`].
 pub fn verify_multi_path<F, H: MerkleHash<F>>(
     root: &Digest,
     depth: u32,
+    log_cap: u32,
     leaves: Vec<(usize, Digest)>,
     sibling: impl FnMut() -> Option<Digest>,
 ) -> bool {
-    expand_multi_path::<F, H>(depth, &leaves, sibling).is_some_and(|(r, _)| r == *root)
+    expand_multi_path::<F, H>(depth, log_cap, &leaves, sibling).is_some_and(|(r, ..)| r == *root)
 }
 
 /// Whether `path` authenticates `leaf` as leaf `index` of the tree of root
@@ -310,34 +328,41 @@ mod tests {
     fn test_multi_paths() {
         let leaves: Vec<_> = (0..16).map(leaf).collect();
         let tree = MerkleTree::new::<F, H>(leaves.clone());
-        let verify = |indices: &[usize], proof: &[Digest]| {
-            let opened = indices.iter().map(|&i| (i, leaves[i])).collect();
-            let mut proof = proof.iter().copied();
-            verify_multi_path::<F, H>(&tree.root(), 4, opened, || proof.next())
-                && proof.next().is_none()
-        };
-        for indices in [
-            vec![0],
-            vec![0, 1],
-            vec![1, 2, 7],
-            vec![3, 4, 5, 15],
-            (0..16).collect(),
-        ] {
-            let proof = tree.multi_path(&indices);
-            assert!(verify(&indices, &proof));
-            assert!(!verify(&indices, &proof[..proof.len().saturating_sub(1)]) || proof.is_empty());
-            let mut wrong = indices.clone();
-            wrong[0] ^= 1;
-            wrong.sort();
-            assert!(wrong.windows(2).any(|w| w[0] == w[1]) || !verify(&wrong, &proof));
-            let opened: Vec<_> = indices.iter().map(|&i| (i, leaves[i])).collect();
-            let mut siblings = proof.iter().copied();
-            let (_, paths) = expand_multi_path::<F, H>(4, &opened, || siblings.next()).unwrap();
-            for (&i, path) in indices.iter().zip(paths) {
-                assert_eq!(path, tree.path(i));
+        for log_cap in [0, 2, 4] {
+            let verify = |indices: &[usize], proof: &[Digest]| {
+                let opened = indices.iter().map(|&i| (i, leaves[i])).collect();
+                let mut proof = proof.iter().copied();
+                verify_multi_path::<F, H>(&tree.root(), 4, log_cap, opened, || proof.next())
+                    && proof.next().is_none()
+            };
+            for indices in [
+                vec![0],
+                vec![0, 1],
+                vec![1, 2, 7],
+                vec![3, 4, 5, 15],
+                (0..16).collect(),
+            ] {
+                let proof = tree.multi_path(&indices, log_cap);
+                assert!(verify(&indices, &proof));
+                assert!(
+                    !verify(&indices, &proof[..proof.len().saturating_sub(1)]) || proof.is_empty()
+                );
+                let mut wrong = indices.clone();
+                wrong[0] ^= 1;
+                wrong.sort();
+                assert!(wrong.windows(2).any(|w| w[0] == w[1]) || !verify(&wrong, &proof));
+                let opened: Vec<_> = indices.iter().map(|&i| (i, leaves[i])).collect();
+                let mut siblings = proof.iter().copied();
+                let (_, paths, cap) =
+                    expand_multi_path::<F, H>(4, log_cap, &opened, || siblings.next()).unwrap();
+                assert_eq!(cap, tree.layers[4 - log_cap as usize]);
+                for (&i, path) in indices.iter().zip(paths) {
+                    assert_eq!(path, tree.path(i)[..4 - log_cap as usize]);
+                }
             }
         }
-        assert_eq!(tree.multi_path(&(0..16).collect::<Vec<_>>()).len(), 0);
-        assert_eq!(tree.multi_path(&[0, 15]).len(), 6);
+        assert_eq!(tree.multi_path(&(0..16).collect::<Vec<_>>(), 0).len(), 0);
+        assert_eq!(tree.multi_path(&[0, 15], 0).len(), 6);
+        assert_eq!(tree.multi_path(&[0, 15], 2).len(), 6);
     }
 }

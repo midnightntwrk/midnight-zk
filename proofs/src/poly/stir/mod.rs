@@ -79,6 +79,12 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32, H>
     /// The log of the degree bound at or below which a fold is sent in clear.
     pub const FINAL_LOG_DEGREE: u32 = 8;
 
+    /// The log of the number of nodes of the cap that the openings of a
+    /// Merkle tree of depth `depth` determine.
+    pub fn log_cap(depth: u32) -> u32 {
+        depth.min(3)
+    }
+
     /// The number of rounds committing to a fold, for `f_0` of degree below
     /// `2^k`.
     pub fn num_rounds(k: u32) -> u32 {
@@ -443,7 +449,7 @@ where
                             .try_for_each(|v| transcript.write_unabsorbed(v))
                             .map_err(io_err)?;
                     }
-                    for d in group.tree.multi_path(&positions) {
+                    for d in group.tree.multi_path(&positions, Self::log_cap(log_n)) {
                         write_sibling(transcript, d).map_err(io_err)?;
                     }
                 }
@@ -455,7 +461,7 @@ where
                     }
                 }
             }
-            for d in oracle.1.multi_path(&leaves) {
+            for d in oracle.1.multi_path(&leaves, Self::log_cap(log_n - LOG_FOLDING)) {
                 write_sibling(transcript, d).map_err(io_err)?;
             }
 
@@ -540,7 +546,8 @@ where
                         .map_err(io_err)?;
                     let hashed = positions.iter().copied().zip(hash_rows::<F, F, H>(&rows));
                     let read = || read_sibling(transcript).ok();
-                    if !verify_multi_path::<F, H>(&commitment.root, log_n, hashed.collect(), read) {
+                    let (root, log_cap) = (&commitment.root, Self::log_cap(log_n));
+                    if !verify_multi_path::<F, H>(root, log_n, log_cap, hashed.collect(), read) {
                         return Err(Error::OpeningError);
                     }
                     opened.push(rows);
@@ -566,7 +573,8 @@ where
             }
             let hashed = leaves.iter().copied().zip(hash_rows::<F, F::Ext, H>(&values));
             let read = || read_sibling(transcript).ok();
-            if !verify_multi_path::<F, H>(&root, log_n - LOG_FOLDING, hashed.collect(), read) {
+            let (depth, hashed) = (log_n - LOG_FOLDING, hashed.collect());
+            if !verify_multi_path::<F, H>(&root, depth, Self::log_cap(depth), hashed, read) {
                 return Err(Error::OpeningError);
             }
             if let Some(quotient) = &quotient {

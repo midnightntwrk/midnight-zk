@@ -318,17 +318,45 @@ impl StirChips {
         values: &[Value<F>],
         bits: &[AssignedBit<F>],
         siblings: &[Value<[F; 4]>],
-        root: &AssignedDigest,
+        cap: &Cap,
         guard: &mut StirGuard,
     ) -> Result<Vec<AssignedNative<F>>, Error> {
         let zero = self.native.assign_fixed(l, F::ZERO)?;
         let one = self.native.assign_fixed(l, F::ONE)?;
+        let (bits, top) = bits.split_at(siblings.len());
         let (computed, cells) =
             self.poseidon.leaf_root(l, (&zero, &one), values, bits, siblings)?;
-        for (a, b) in computed.iter().zip(root) {
-            guard.equal.push((a.clone(), b.clone()));
+        for (a, b) in computed.iter().zip(cap.select(l, self, top)?) {
+            guard.equal.push((a.clone(), b));
         }
         Ok(cells)
+    }
+
+    /// The cap of `2^log_cap` digests `cap` (default digests if unknown) of the
+    /// tree of root `root`.
+    fn assign_cap(
+        &self,
+        l: &mut impl Layouter<F>,
+        cap: Option<&Vec<Digest>>,
+        log_cap: u32,
+        root: &AssignedDigest,
+        guard: &mut StirGuard,
+    ) -> Result<Cap, Error> {
+        let nodes = (0..1usize << log_cap)
+            .map(|i| {
+                let d = digest_elements(&cap.and_then(|c| c.get(i).copied()).unwrap_or_default());
+                let cells = self.native.assign_many(l, &d.map(Value::known))?;
+                Ok(cells.try_into().unwrap())
+            })
+            .collect::<Result<Vec<AssignedDigest>, Error>>()?;
+        let mut layer = nodes.clone();
+        while layer.len() > 1 {
+            layer = (layer.chunks(2))
+                .map(|pair| self.poseidon.hash_node(l, &self.native, &pair[0], &pair[1]))
+                .collect::<Result<_, _>>()?;
+        }
+        guard.equal.extend(layer[0].iter().cloned().zip(root.iter().cloned()));
+        Ok(Cap(nodes))
     }
 
     /// The digests of `path`, or `depth` default digests.
@@ -351,6 +379,35 @@ impl StirChips {
     ) -> Result<Vec<AssignedExt<F>>, Error> {
         let zero = self.native.assign_fixed(l, F::ZERO)?;
         self.poseidon.horner(l, &zero, polys, x)
+    }
+}
+
+/// The nodes of a Merkle tree at the depth of its cap, left to right.
+struct Cap(Vec<AssignedDigest>);
+
+impl Cap {
+    /// The node of index `Σ_j 2^j bits_j`.
+    fn select(
+        &self,
+        l: &mut impl Layouter<F>,
+        chips: &StirChips,
+        bits: &[AssignedBit<F>],
+    ) -> Result<Vec<AssignedNative<F>>, Error> {
+        // Pairs of elements of a digest as elements of the extension, whose
+        // coordinates are selected on different native chips.
+        let mut layer: Vec<Vec<AssignedExt<F>>> = (self.0.iter())
+            .map(|d| d.chunks(2).map(|c| AssignedExt(c.to_vec())).collect())
+            .collect();
+        for bit in bits {
+            layer = (layer.chunks(2))
+                .map(|pair| {
+                    (pair[1].iter().zip(&pair[0]))
+                        .map(|(x, y)| chips.ext.select(l, bit, x, y))
+                        .collect::<Result<_, _>>()
+                })
+                .collect::<Result<_, Error>>()?;
+        }
+        Ok(layer.remove(0).into_iter().flat_map(|e| e.0).collect())
     }
 }
 
@@ -755,21 +812,22 @@ struct Opened<T> {
 }
 
 /// Parses the openings of the leaves of `positions` (if known) and their
-/// multi-path, as written by the prover, and returns those of every position.
+/// multi-path with a cap of `2^log_cap` nodes, as written by the prover, and
+/// returns those of every position, with paths up to the cap, and the cap.
 /// `read_leaf` reads the values of a leaf, and `coords` gives the elements
 /// of `F` its digest hashes.
 fn parse_openings<V: Clone, T: InCircuitTranscript<F>>(
     positions: &Option<Vec<usize>>,
-    depth: u32,
+    (depth, log_cap): (u32, u32),
     transcript: &mut T,
     mut read_leaf: impl FnMut(&mut T, usize) -> Vec<V>,
     coords: impl Fn(&[V]) -> Vec<F>,
-) -> Vec<Opened<V>>
+) -> (Vec<Opened<V>>, Option<Vec<Digest>>)
 where
     FriCommitment: Hashable<T::Hash>,
 {
     let Some(positions) = positions else {
-        return vec![];
+        return (vec![], None);
     };
     let mut distinct = positions.clone();
     distinct.sort_unstable();
@@ -778,8 +836,9 @@ where
     let digests = P::hash_leaves(&values.iter().map(|v| coords(v)).collect::<Vec<_>>());
     let leaves: Vec<_> = distinct.iter().copied().zip(digests).collect();
     let read_digest = || transcript.read_unabsorbed::<FriCommitment>().map(|c| *c.root());
-    let paths = expand_multi_path::<F, P>(depth, &leaves, read_digest).map(|(_, paths)| paths);
-    (positions.iter())
+    let expanded = expand_multi_path::<F, P>(depth, log_cap, &leaves, read_digest);
+    let (paths, cap) = expanded.map(|(_, paths, cap)| (paths, cap)).unzip();
+    let opened = (positions.iter())
         .map(|p| {
             let i = distinct.binary_search(p).unwrap();
             Opened {
@@ -787,7 +846,8 @@ where
                 path: paths.as_ref().map(|paths| paths[i].clone()),
             }
         })
-        .collect()
+        .collect();
+    (opened, cap)
 }
 
 /// In-circuit verification of [`StirPCS`] openings, whose commitments are
@@ -976,11 +1036,12 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             let mut sampled = vec![];
             if i == 0 {
                 let mut rows: Vec<Vec<Vec<AssignedNative<F>>>> = vec![vec![]; num_queries];
+                let log_cap = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::log_cap(log_n);
                 for commitment in &deep.groups {
                     let width = commitment.labels.len();
-                    let opened = parse_openings(
+                    let (opened, cap) = parse_openings(
                         &positions,
-                        log_n,
+                        (log_n, log_cap),
                         transcript,
                         |t, _| {
                             (0..width)
@@ -989,15 +1050,16 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                         },
                         |v: &[F]| v.to_vec(),
                     );
+                    let cap =
+                        chips.assign_cap(l, cap.as_ref(), log_cap, &commitment.root, &mut guard)?;
                     for (j, b) in bits.iter().enumerate() {
                         let o = opened.get(j);
                         let values: Vec<_> = (0..width)
                             .map(|c| Value::known(o.map_or(F::ZERO, |o| o.values[c])))
                             .collect();
-                        let path =
-                            StirChips::path_values(o.and_then(|o| o.path.as_ref()), log_n as usize);
-                        let values =
-                            chips.check_path(l, &values, b, &path, &commitment.root, &mut guard)?;
+                        let depth = (log_n - log_cap) as usize;
+                        let path = StirChips::path_values(o.and_then(|o| o.path.as_ref()), depth);
+                        let values = chips.check_path(l, &values, b, &path, &cap, &mut guard)?;
                         rows[j].push(values);
                     }
                 }
@@ -1012,9 +1074,11 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
             // The opened leaves of `f_i`.
             let sampled_values: Vec<Option<E>> =
                 sampled.iter().map(|(_, v)| known(v.value())).collect();
-            let opened = parse_openings(
+            let depth = log_n - LOG_FOLDING;
+            let log_cap = S::<LOG_BLOWUP, LOG_FOLDING, POW_BITS>::log_cap(depth);
+            let (opened, cap) = parse_openings(
                 &leaf_positions,
-                log_n - LOG_FOLDING,
+                (depth, log_cap),
                 transcript,
                 |t, leaf| {
                     (leaf * arity..(leaf + 1) * arity)
@@ -1030,6 +1094,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                 },
                 |v: &[E]| v.iter().flat_map(|e| [e.c0, e.c1]).collect(),
             );
+            let cap = chips.assign_cap(l, cap.as_ref(), log_cap, &root, &mut guard)?;
             let mut folds = vec![];
             let mut points = vec![];
             for (j, b) in bits.iter().enumerate() {
@@ -1040,16 +1105,10 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                     values.iter().flat_map(|v| (0..2).map(|i| Value::known(v.coord(i)))).collect();
                 let path = StirChips::path_values(
                     o.and_then(|o| o.path.as_ref()),
-                    (log_n - LOG_FOLDING) as usize,
+                    (depth - log_cap) as usize,
                 );
-                let coords = chips.check_path(
-                    l,
-                    &coords,
-                    &b[LOG_FOLDING as usize..],
-                    &path,
-                    &root,
-                    &mut guard,
-                )?;
+                let bits = &b[LOG_FOLDING as usize..];
+                let coords = chips.check_path(l, &coords, bits, &path, &cap, &mut guard)?;
                 let mut values: Vec<_> =
                     coords.chunks(2).map(|c| AssignedExt(c.to_vec())).collect();
                 let first = (&firsts[j], &chips.inv_base(l, &firsts[j], &mut guard)?);
