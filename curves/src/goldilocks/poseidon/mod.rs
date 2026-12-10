@@ -98,9 +98,10 @@ fn full_rounds(state: &mut [F; WIDTH], rounds: core::ops::Range<usize>) {
 }
 
 /// The partial rounds, as a dense matrix followed by sparse ones: every round
-/// matrix is `[[m_00, v], [ŵ, Id]]` up to a change of basis.
+/// matrix is `[[m_00, v], [ŵ, Id]]` up to a change of basis, passing the
+/// S-box input of round `i` to `sbox_input(i, _)`.
 #[inline(always)]
-fn partial_rounds(state: &mut [F; WIDTH]) {
+fn partial_rounds(state: &mut [F; WIDTH], mut sbox_input: impl FnMut(usize, F)) {
     state
         .iter_mut()
         .zip(&FAST_PARTIAL_FIRST_ROUND_CONSTANT)
@@ -114,6 +115,7 @@ fn partial_rounds(state: &mut [F; WIDTH]) {
     }
     *state = init;
     for (i, c) in FAST_PARTIAL_ROUND_CONSTANTS.iter().enumerate() {
+        sbox_input(i, state[0]);
         state[0] = sbox(state[0]) + F(*c);
         // `m_00 s_0 + ŵ · s_{1..}`, over 160 bits.
         let (mut lo, mut hi) = (
@@ -137,12 +139,44 @@ fn partial_rounds(state: &mut [F; WIDTH]) {
 /// The Poseidon permutation.
 pub fn permutation(mut state: [F; WIDTH]) -> [F; WIDTH] {
     full_rounds(&mut state, 0..HALF_FULL_ROUNDS);
-    partial_rounds(&mut state);
+    partial_rounds(&mut state, |_, _| {});
     full_rounds(
         &mut state,
         HALF_FULL_ROUNDS + PARTIAL_ROUNDS..2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS,
     );
     state
+}
+
+/// The intermediate values of the permutation of a state.
+pub struct Trace {
+    /// The state after each full round.
+    pub full_rounds: [[F; WIDTH]; 2 * HALF_FULL_ROUNDS],
+    /// The S-box input of each partial round.
+    pub sbox_inputs: [F; PARTIAL_ROUNDS],
+    /// The state after the partial rounds.
+    pub partial_rounds: [F; WIDTH],
+}
+
+/// The intermediate values of the permutation of `state`.
+pub fn trace(mut state: [F; WIDTH]) -> Trace {
+    let mut sbox_inputs = [F::ZERO; PARTIAL_ROUNDS];
+    let mut full = [[F::ZERO; WIDTH]; 2 * HALF_FULL_ROUNDS];
+    for (r, round) in full[..HALF_FULL_ROUNDS].iter_mut().enumerate() {
+        full_rounds(&mut state, r..r + 1);
+        *round = state;
+    }
+    partial_rounds(&mut state, |i, x| sbox_inputs[i] = x);
+    let partial = state;
+    for (r, round) in full[HALF_FULL_ROUNDS..].iter_mut().enumerate() {
+        let r = HALF_FULL_ROUNDS + PARTIAL_ROUNDS + r;
+        full_rounds(&mut state, r..r + 1);
+        *round = state;
+    }
+    Trace {
+        full_rounds: full,
+        sbox_inputs,
+        partial_rounds: partial,
+    }
 }
 
 /// The permutation of every state of `states`, 8 of them at once with
