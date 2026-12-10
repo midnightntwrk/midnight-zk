@@ -55,6 +55,8 @@ pub struct IvcWitness<T: Ivc> {
 #[derive(Clone, Debug)]
 pub struct IvcConfig {
     native: NativeConfig,
+    /// The native chip of the second coordinate of the extension.
+    native_1: NativeConfig,
     range_check: RangeCheckConfig<F>,
     poseidon: PoseidonGoldilocksConfig,
 }
@@ -140,8 +142,16 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
             core::array::from_fn(|_| meta.fixed_column());
         let instances = [meta.instance_column(), meta.instance_column()];
         let poseidon_advice = core::array::from_fn(|_| meta.advice_column());
+        let advice_1: [_; NB_ARITH_COLS] = core::array::from_fn(|_| meta.advice_column());
+        advice_1.iter().for_each(|c| meta.enable_equality(*c));
+        let fixed_1: [_; NB_ARITH_COLS + NB_EXTRA_ARITH_FIXED_COLS] =
+            core::array::from_fn(|_| meta.fixed_column());
         IvcConfig {
             native: NativeChip::configure(meta, &(advice.to_vec(), fixed.to_vec(), instances)),
+            native_1: NativeChip::configure(
+                meta,
+                &(advice_1.to_vec(), fixed_1.to_vec(), instances),
+            ),
             range_check: RangeCheckChip::configure(
                 meta,
                 &(advice.to_vec(), fixed[..4].to_vec(), RANGE_CHECK_BIT_LEN),
@@ -164,7 +174,10 @@ impl<T: Ivc, const LOG_BLOWUP: u32> Circuit<F> for IvcCircuit<T, LOG_BLOWUP> {
             &self.ctx,
         );
 
-        let stir_chips = StirChips::new(&native, &poseidon, self.k);
+        let native_1 =
+            NativeGadget::new(NativeChip::new(&config.native_1, &()), range_check.clone());
+        let stir_chips = StirChips::new(&native, &poseidon, self.k)
+            .with_coordinate_natives(vec![native.clone(), native_1]);
         let verifier = VerifierGadget::<F, PCS<LOG_BLOWUP>>::new(&stir_chips, &native)
             .with_ext_chip(stir_chips.ext().clone());
         let self_vk = verifier.assign_vk_as_public_input(l, self.vk.as_ref(), &self.cs)?;

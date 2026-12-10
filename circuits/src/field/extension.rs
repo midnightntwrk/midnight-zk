@@ -106,6 +106,8 @@ fn unit<F: CircuitField + WithExtension>(j: usize) -> F::Ext {
 #[derive(Clone, Debug)]
 pub struct ExtChip<F: CircuitField> {
     native: NativeGadget<F>,
+    /// The gadgets of the arithmetic of each coordinate, `native` if none.
+    coordinates: Vec<NativeGadget<F>>,
     mul: Option<ExtMulConfig>,
     /// The number of products so far, which picks the group of the next.
     products: Arc<AtomicUsize>,
@@ -116,6 +118,7 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
     pub fn new(native: &NativeGadget<F>) -> Self {
         ExtChip {
             native: native.clone(),
+            coordinates: vec![],
             mul: None,
             products: Arc::default(),
         }
@@ -125,9 +128,22 @@ impl<F: CircuitField + WithExtension> ExtChip<F> {
     pub fn with_mul(native: &NativeGadget<F>, mul: &ExtMulConfig) -> Self {
         ExtChip {
             native: native.clone(),
+            coordinates: vec![],
             mul: Some(mul.clone()),
             products: Arc::default(),
         }
+    }
+
+    /// The chip with the arithmetic of coordinate `i` on `coordinates[i]`,
+    /// whose cells must be in columns with equality enabled.
+    pub fn with_coordinate_natives(mut self, coordinates: Vec<NativeGadget<F>>) -> Self {
+        self.coordinates = coordinates;
+        self
+    }
+
+    /// The gadget of the arithmetic of coordinate `i`.
+    fn coordinate(&self, i: usize) -> &NativeGadget<F> {
+        self.coordinates.get(i).unwrap_or(&self.native)
     }
 
     /// The product of `x` and `y` in the gate `config`.
@@ -271,7 +287,8 @@ impl<F: CircuitField + WithExtension> ArithInstructions<F, AssignedExt<F>> for E
                 })
                 .filter(|(c, _)| *c != F::ZERO)
                 .collect();
-            self.native.linear_combination(layouter, &native_terms, constant.coord(i))
+            self.coordinate(i)
+                .linear_combination(layouter, &native_terms, constant.coord(i))
         });
         Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
     }
@@ -305,14 +322,14 @@ impl<F: CircuitField + WithExtension> ArithInstructions<F, AssignedExt<F>> for E
                 }
             }
         }
-        let coords = products.iter().map(|terms| {
+        let coords = products.iter().enumerate().map(|(i, terms)| {
             let mut acc: Option<AssignedNative<F>> = None;
             for (m, j, l) in terms {
                 let (c, z) = match &acc {
                     Some(acc) => (F::ONE, acc),
                     None => (F::ZERO, &x.0[*j]),
                 };
-                acc = Some(self.native.add_and_mul(
+                acc = Some(self.coordinate(i).add_and_mul(
                     layouter,
                     (F::ZERO, &x.0[*j]),
                     (F::ZERO, &y.0[*l]),
@@ -483,7 +500,10 @@ impl<F: CircuitField + WithExtension> ExtInstructions<F, AssignedExt<F>> for Ext
         x: &AssignedExt<F>,
         c: &AssignedNative<F>,
     ) -> Result<AssignedExt<F>, Error> {
-        let coords = x.0.iter().map(|x_i| self.native.mul(layouter, x_i, c, None));
+        let coords =
+            x.0.iter()
+                .enumerate()
+                .map(|(i, x_i)| self.coordinate(i).mul(layouter, x_i, c, None));
         Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
     }
 
@@ -494,7 +514,8 @@ impl<F: CircuitField + WithExtension> ExtInstructions<F, AssignedExt<F>> for Ext
         x: &AssignedExt<F>,
         y: &AssignedExt<F>,
     ) -> Result<AssignedExt<F>, Error> {
-        let coords = (x.0.iter().zip(&y.0)).map(|(a, b)| self.native.select(layouter, bit, a, b));
+        let coords = (x.0.iter().zip(&y.0).enumerate())
+            .map(|(i, (a, b))| self.coordinate(i).select(layouter, bit, a, b));
         Ok(AssignedExt(coords.collect::<Result<_, _>>()?))
     }
 

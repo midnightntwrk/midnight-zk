@@ -213,6 +213,13 @@ impl StirChips {
         }
     }
 
+    /// The chips with the arithmetic of coordinate `i` of the extension on
+    /// `coordinates[i]`, as in [`ExtChip::with_coordinate_natives`].
+    pub fn with_coordinate_natives(mut self, coordinates: Vec<NativeGadget<F>>) -> Self {
+        self.ext = self.ext.with_coordinate_natives(coordinates);
+        self
+    }
+
     /// The native gadget.
     pub fn native(&self) -> &NativeGadget<F> {
         &self.native
