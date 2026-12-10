@@ -98,10 +98,10 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
         let mut omega_inv = omega; // Inversion computed later
 
         // The coset evaluation domain is:
-        // zeta {1, extended_omega, extended_omega^2, ...,
-        // extended_omega^{(2^extended_k) - 1}}
-        let g_coset = F::ZETA;
-        let g_coset_inv = g_coset.square();
+        // g {1, extended_omega, extended_omega^2, ...,
+        // extended_omega^{(2^extended_k) - 1}}, for the multiplicative generator g
+        let g_coset = F::MULTIPLICATIVE_GENERATOR;
+        let mut g_coset_inv = g_coset; // Inversion computed later
 
         let mut t_evaluations = Vec::with_capacity(1 << (extended_k - k));
         {
@@ -119,7 +119,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
             }
             assert_eq!(t_evaluations.len(), 1 << (extended_k - k));
 
-            // Subtract 1 from each to give us t_evaluations[i] = t(zeta * extended_omega^i)
+            // Subtract 1 from each to give us t_evaluations[i] = t(g * extended_omega^i)
             for coeff in &mut t_evaluations {
                 *coeff -= &F::ONE;
             }
@@ -143,6 +143,7 @@ impl<F: WithSmallOrderMulGroup<3>> EvaluationDomain<F> {
             .chain(Some(&mut barycentric_weight))
             .chain(Some(&mut extended_omega_inv))
             .chain(Some(&mut omega_inv))
+            .chain(Some(&mut g_coset_inv))
             .batch_invert();
 
         EvaluationDomain {
@@ -306,7 +307,7 @@ impl<F: PrimeField> FftDomain<F> {
         let n_real = a.values.len();
         assert_eq!(n_real, 1 << self.domain.k);
 
-        self.domain.distribute_powers_zeta(&mut a.values, true);
+        self.domain.distribute_powers(&mut a.values, true);
         a.values.resize(self.domain.extended_len(), F::ZERO);
         fft_coeff_to_extended(
             &mut a.values,
@@ -339,7 +340,7 @@ impl<F: PrimeField> FftDomain<F> {
 
         // Distribute powers to move from coset; opposite from the
         // transformation we performed earlier.
-        self.domain.distribute_powers_zeta(&mut a.values, false);
+        self.domain.distribute_powers(&mut a.values, false);
 
         a.values
     }
@@ -363,7 +364,7 @@ impl<F: PrimeField> FftDomain<F> {
         );
 
         a.values.truncate(self.domain.n as usize);
-        self.domain.distribute_powers_zeta(&mut a.values, false);
+        self.domain.distribute_powers(&mut a.values, false);
 
         best_fft_with_twiddles(&mut a.values, &self.omega, self.domain.k);
 
@@ -398,13 +399,8 @@ impl<F: PrimeField> EvaluationDomain<F> {
         }
     }
 
-    /// Given a slice of group elements `[a_0, a_1, a_2, ...]`, this returns
-    /// `[a_0, [zeta]a_1, [zeta^2]a_2, a_3, [zeta]a_4, [zeta^2]a_5, a_6, ...]`,
-    /// where zeta is a cube root of unity in the multiplicative subgroup with
-    /// order (p - 1), i.e. zeta^3 = 1.
-    ///
-    /// `into_coset` should be set to `true` when moving into the coset,
-    /// and `false` when moving out. This toggles the choice of `zeta`.
+    /// The inverse FFT of `a`, given the `twiddles` of the inverse root of
+    /// unity and `divisor = 2^-log_n`.
     fn ifft(a: &mut [F], twiddles: &[F], log_n: u32, divisor: F) {
         best_fft_with_twiddles(a, twiddles, log_n);
         parallelize(a, |a, _| {
@@ -414,20 +410,19 @@ impl<F: PrimeField> EvaluationDomain<F> {
         });
     }
 
-    fn distribute_powers_zeta(&self, a: &mut [F], into_coset: bool) {
-        let coset_powers = if into_coset {
-            [self.g_coset, self.g_coset_inv]
+    /// Multiplies `a[i]` by `g^i`, with `g` the coset shift when moving into
+    /// the coset (`into_coset`) and its inverse when moving out of it.
+    fn distribute_powers(&self, a: &mut [F], into_coset: bool) {
+        let g = if into_coset {
+            self.g_coset
         } else {
-            [self.g_coset_inv, self.g_coset]
+            self.g_coset_inv
         };
-        parallelize(a, |a, mut index| {
+        parallelize(a, |a, start| {
+            let mut g_i = g.pow_vartime([start as u64]);
             for a in a {
-                // Distribute powers to move into/from coset
-                let i = index % (coset_powers.len() + 1);
-                if i != 0 {
-                    *a *= &coset_powers[i - 1];
-                }
-                index += 1;
+                *a *= &g_i;
+                g_i *= &g;
             }
         });
     }
