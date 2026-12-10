@@ -298,7 +298,7 @@ impl<F: PrimeField> FftDomain<F> {
     ///
     /// Uses a pruned DIF FFT that exploits the zero-padded structure
     /// (`n_real = 2^k` coefficients padded to `2^extended_k`) to skip work on
-    /// all-zero subtrees. Falls back to standard DIT for non-Fq fields.
+    /// all-zero subtrees.
     pub fn coeff_to_extended(
         &self,
         mut a: Polynomial<F, Coeff>,

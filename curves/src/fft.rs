@@ -100,41 +100,29 @@ pub fn best_fft_with_twiddles<Scalar: Field, G: FftGroup<Scalar>>(
     }
 }
 
+/// Below this size, the halves of an FFT are not transformed in parallel.
+const PARALLEL_SIZE: usize = 1 << 12;
+
+/// Runs `a` and `b`, in parallel if the FFT they split is of size `n` at least
+/// [`PARALLEL_SIZE`].
+fn join(n: usize, a: impl FnOnce() + Send, b: impl FnOnce() + Send) {
+    match n < PARALLEL_SIZE {
+        true => (a(), b()),
+        false => rayon::join(a, b),
+    };
+}
+
 /// FFT for the `coeff_to_extended` pattern: the first `n_real` entries of `a`
 /// hold coefficients and the rest are zero-padded out to `2^log_n`. Exploits
 /// the zero-padded structure to skip butterfly work on all-zero subtrees.
-///
-/// Uses pruned DIF (Gentleman-Sande) when `G` is the BLS12-381 scalar field
-/// [`Fq`]; falls back to standard DIT for other fields. The TypeId check is
-/// monomorphized to a constant — zero runtime cost.
 pub fn fft_coeff_to_extended<Scalar: Field, G: FftGroup<Scalar>>(
     a: &mut [G],
     twiddles: &[Scalar],
     log_n: u32,
     n_real: usize,
 ) {
-    if TypeId::of::<G>() == TypeId::of::<Fq>() && TypeId::of::<Scalar>() == TypeId::of::<Fq>() {
-        // SAFETY: G == Fq == Scalar verified by TypeId. Fq is #[repr(transparent)].
-        let a = unsafe { &mut *(a as *mut [G] as *mut [Fq]) };
-        let tw = unsafe { &*(twiddles as *const [Scalar] as *const [Fq]) };
-        fft_dif_pruned_fq(a, tw, log_n, n_real);
-    } else {
-        best_fft_with_twiddles(a, twiddles, log_n);
-    }
-}
-
-/// Pruned DIF (Gentleman-Sande) FFT for zero-padded input. `a[0..n_real]` are
-/// data, `a[n_real..n]` are zero.
-///
-/// DIF does large-stride butterflies first (on cold data) and small-stride
-/// last (leaving data warm for the final bit-reversal). The pruning skips
-/// butterflies whose operands are both zero and replaces `(data, 0)`
-/// butterflies with a single multiply.
-fn fft_dif_pruned_fq(a: &mut [Fq], twiddles: &[Fq], log_n: u32, n_real: usize) {
-    let n = a.len();
-    assert_eq!(n, 1 << log_n);
-    recursive_dif_pruned(a, n, 1, twiddles, n_real);
-    for k in 0..n {
+    fft_dif_pruned(a, twiddles, n_real);
+    for k in 0..a.len() {
         let rk = bitreverse(k, log_n);
         if k < rk {
             a.swap(rk, k);
@@ -142,10 +130,30 @@ fn fft_dif_pruned_fq(a: &mut [Fq], twiddles: &[Fq], log_n: u32, n_real: usize) {
     }
 }
 
+/// [`fft_coeff_to_extended`], with the result in bit-reversed order.
+///
+/// Uses pruned DIF (Gentleman-Sande): large-stride butterflies come first, the
+/// butterflies whose operands are both zero are skipped and `(data, 0)`
+/// butterflies are replaced with a single multiply.
+pub fn fft_dif_pruned<Scalar: Field, G: FftGroup<Scalar>>(
+    a: &mut [G],
+    twiddles: &[Scalar],
+    n_real: usize,
+) {
+    assert!(a.len().is_power_of_two());
+    recursive_dif_pruned(a, a.len(), 1, twiddles, n_real);
+}
+
 /// Recursive DIF butterflies assuming the first `nz` entries of `a` are
 /// potentially non-zero and the remaining `n - nz` are zero. Maintains this
 /// "data-at-front" invariant across recursive calls.
-fn recursive_dif_pruned(a: &mut [Fq], n: usize, tc: usize, tw: &[Fq], nz: usize) {
+fn recursive_dif_pruned<Scalar: Field, G: FftGroup<Scalar>>(
+    a: &mut [G],
+    n: usize,
+    tc: usize,
+    tw: &[Scalar],
+    nz: usize,
+) {
     if nz == 0 {
         return;
     }
@@ -179,7 +187,8 @@ fn recursive_dif_pruned(a: &mut [Fq], n: usize, tc: usize, tw: &[Fq], nz: usize)
     // non-zero entries, placed at the front.
     let child_nz = nz.min(h);
     let (left, right) = a.split_at_mut(h);
-    rayon::join(
+    join(
+        n,
         || recursive_dif_pruned(left, h, tc * 2, tw, child_nz),
         || recursive_dif_pruned(right, h, tc * 2, tw, child_nz),
     );
@@ -188,12 +197,24 @@ fn recursive_dif_pruned(a: &mut [Fq], n: usize, tc: usize, tw: &[Fq], nz: usize)
 /// In-place Gentleman-Sande butterfly on `a\[i\]` and `a\[j\]` with twiddle
 /// `t`: (a\[i\], a\[j\]) ← (a\[i\] + a\[j\], (a\[i\] - a\[j\])·t).
 #[inline(always)]
-fn gs(a: &mut [Fq], i: usize, j: usize, t: &Fq) {
-    // SAFETY: i != j and both in bounds — callers always supply i = k, j = k + h
-    // with k < h <= a.len()/2.
-    unsafe {
-        let p = a.as_mut_ptr();
-        Fq::gs_butterfly(&mut *p.add(i), &mut *p.add(j), t);
+fn gs<Scalar: Field, G: FftGroup<Scalar>>(a: &mut [G], i: usize, j: usize, t: &Scalar) {
+    if TypeId::of::<G>() == TypeId::of::<Fq>() && TypeId::of::<Scalar>() == TypeId::of::<Fq>() {
+        // SAFETY: G == Fq == Scalar verified by TypeId, and i != j are both in
+        // bounds: callers always supply i = k, j = k + h with k < h <= a.len()/2.
+        unsafe {
+            let p = a.as_mut_ptr() as *mut Fq;
+            Fq::gs_butterfly(
+                &mut *p.add(i),
+                &mut *p.add(j),
+                &*(t as *const Scalar as *const Fq),
+            );
+        }
+    } else {
+        let b = a[j];
+        a[j] = a[i];
+        a[i] += &b;
+        a[j] -= &b;
+        a[j] *= t;
     }
 }
 
@@ -212,7 +233,8 @@ pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
         a[1] -= &t;
     } else {
         let (left, right) = a.split_at_mut(n / 2);
-        rayon::join(
+        join(
+            n,
             || recursive_butterfly_arithmetic(left, n / 2, twiddle_chunk * 2, twiddles),
             || recursive_butterfly_arithmetic(right, n / 2, twiddle_chunk * 2, twiddles),
         );
