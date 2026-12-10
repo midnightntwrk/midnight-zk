@@ -40,7 +40,7 @@ use midnight_curves::{
     ff_ext::ExtensionField,
     goldilocks::{
         Goldilocks as F, GoldilocksExt2 as E,
-        poseidon::{HALF_FULL_ROUNDS, PARTIAL_ROUNDS, mds, round_constants},
+        poseidon::{HALF_FULL_ROUNDS, PARTIAL_ROUNDS, mds, round_constants, trace},
     },
 };
 use midnight_proofs::{
@@ -131,12 +131,6 @@ fn position(i: usize) -> (usize, usize) {
 /// A field element or an expression over field elements.
 trait Elem: Clone + Add<Output = Self> + Mul<Output = Self> + Mul<F, Output = Self> {
     fn constant(c: F) -> Self;
-}
-
-impl Elem for F {
-    fn constant(c: F) -> Self {
-        c
-    }
 }
 
 impl Elem for Expression<F> {
@@ -554,12 +548,14 @@ impl PoseidonGoldilocksChip {
         let config = &self.config;
         config.selector.enable(region, offset)?;
         let values = input.map(|input| {
-            let mut cells = input.clone();
-            run(&input, |x| {
-                cells.push(x);
-                x
-            });
+            let t = trace(input.clone().try_into().unwrap());
+            let (first, last) = t.full_rounds.split_at(HALF_FULL_ROUNDS);
+            let cells = input.iter().chain(first.as_flattened()).chain(&t.sbox_inputs[1..]);
             cells
+                .chain(&t.partial_rounds)
+                .chain(last.as_flattened())
+                .copied()
+                .collect::<Vec<_>>()
         });
         let mut output = vec![];
         for i in WIDTH..NB_CELLS {
