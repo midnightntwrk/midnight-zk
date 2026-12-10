@@ -574,51 +574,97 @@ pub(crate) fn prover_groups<'com, F: WithExtension>(
     Ok((coeffs.collect(), n.trailing_zeros()))
 }
 
-/// The coefficients of `Σ_j α^j (f_j(X) - f_j(z_j)) / (X - z_j)` over the
-/// queries `f_j` at `z_j`, all of length `n`.
+/// Queries grouped by the polynomial they open, and polynomials grouped by the
+/// set of points they are opened at.
+#[derive(Debug)]
+pub struct OpeningSets<Z> {
+    /// The distinct points, in the order of their first query.
+    pub points: Vec<Z>,
+    /// Every set of points, by increasing index in `points`, and for every
+    /// polynomial opened at exactly those points, its queries at them, in the
+    /// same order. Sets and polynomials are in the order of their first query.
+    pub sets: Vec<(Vec<usize>, Vec<Vec<usize>>)>,
+}
+
+/// The [`OpeningSets`] of the queries of polynomial `key_j` at `point_j`, for
+/// `(key_j, point_j)` in `queries`.
+pub fn opening_sets<K: PartialEq, Z: PartialEq>(
+    queries: impl IntoIterator<Item = (K, Z)>,
+) -> OpeningSets<Z> {
+    let mut points: Vec<Z> = vec![];
+    let mut polys: Vec<(K, Vec<(usize, usize)>)> = vec![];
+    for (j, (key, point)) in queries.into_iter().enumerate() {
+        let p = points.iter().position(|z| *z == point).unwrap_or_else(|| {
+            points.push(point);
+            points.len() - 1
+        });
+        match polys.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, at)) => at.push((p, j)),
+            None => polys.push((key, vec![(p, j)])),
+        }
+    }
+    let mut sets: Vec<(Vec<usize>, Vec<Vec<usize>>)> = vec![];
+    for (_, mut at) in polys {
+        at.sort_unstable();
+        let (set, queries): (Vec<_>, Vec<_>) = at.into_iter().unzip();
+        match sets.iter_mut().find(|(s, _)| *s == set) {
+            Some((_, polys)) => polys.push(queries),
+            None => sets.push((set, vec![queries])),
+        }
+    }
+    OpeningSets { points, sets }
+}
+
+/// The coefficients of `Σ_S Σ_{j ∈ S} α^j (f_j(X) - L_j(X)) / Z_S(X)` over the
+/// [`opening_sets`] `S` of the queries, where `L_j` interpolates `f_j` on the
+/// points of `S`, `Z_S` vanishes on them, and `j` counts the polynomials of
+/// every set in turn. All polynomials have length `n`.
 pub(crate) fn deep_quotient<F: WithExtension>(
     queries: &[ProverQuery<F>],
     alpha: F::Ext,
     n: usize,
 ) -> Vec<F::Ext> {
-    let mut by_point: Vec<(F::Ext, Vec<_>)> = vec![];
-    for (q, alpha_j) in queries.iter().zip(powers(alpha)) {
-        let i = match by_point.iter().position(|(z, _)| *z == q.point) {
-            Some(i) => i,
-            None => {
-                by_point.push((q.point, vec![]));
-                by_point.len() - 1
-            }
-        };
-        by_point[i].1.push((alpha_j, q.poly().values.as_slice()));
-    }
+    let OpeningSets { points, sets } =
+        opening_sets(queries.iter().map(|q| ((q.group_labels, &q.label), q.point)));
+    let mut alphas = powers(alpha);
     let mut quotient = vec![F::Ext::ZERO; n];
-    for (z, terms) in &by_point {
+    for (set, polys) in &sets {
+        let terms: Vec<_> = (polys.iter())
+            .map(|queries| (alphas.next().unwrap(), queries[0]))
+            .map(|(alpha_j, j)| (alpha_j, queries[j].poly().values.as_slice()))
+            .collect();
         let mut numerator = vec![F::Ext::ZERO; n];
         numerator.par_chunks_mut(1 << 10).enumerate().for_each(|(i, chunk)| {
-            for (alpha_j, poly) in terms {
+            for (alpha_j, poly) in &terms {
                 let coeffs = &poly[i << 10..];
                 chunk.iter_mut().zip(coeffs).for_each(|(a, c)| *a += *alpha_j * *c);
             }
         });
-        let q = kate_division(&numerator, *z);
-        quotient.par_iter_mut().zip(q.par_iter()).for_each(|(a, b)| *a += *b);
+        // The divisions by `X - z`, each exact once the remainder is dropped,
+        // give `(N - L) / Z_S` for the interpolation `L` of `N` on `S`.
+        for p in set {
+            numerator = kate_division(&numerator, points[*p]);
+        }
+        quotient.par_iter_mut().zip(numerator.par_iter()).for_each(|(a, b)| *a += *b);
     }
     quotient
+}
+
+/// The polynomials of an opening set of [`DeepQuotient`]: the points, the
+/// `(group, column)` of every polynomial with its power of `α`, and the
+/// divided differences `c_i = N[z_0, ..., z_i]` of the evaluations of
+/// `N = Σ_j α^j f_j` at the points `z_i`.
+struct DeepSet<F: WithExtension> {
+    points: Vec<F::Ext>,
+    polys: Vec<((usize, usize), F::Ext)>,
+    differences: Vec<F::Ext>,
 }
 
 /// The verifier's view of the quotient of [`deep_quotient`].
 pub(crate) struct DeepQuotient<'com, F: WithExtension> {
     /// The queried commitments, in the order of the prover.
     pub(crate) groups: Vec<&'com FriCommitment>,
-    /// The `(group, column)` of every query.
-    positions: Vec<(usize, usize)>,
-    /// The distinct points, and the point of every query.
-    points: Vec<F::Ext>,
-    query_points: Vec<usize>,
-    /// The evaluation of every query, and its power of `α`.
-    evals: Vec<F::Ext>,
-    alphas: Vec<F::Ext>,
+    sets: Vec<DeepSet<F>>,
 }
 
 impl<'com, F: WithExtension> DeepQuotient<'com, F> {
@@ -641,23 +687,35 @@ impl<'com, F: WithExtension> DeepQuotient<'com, F> {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::OpeningError)?;
-        let mut points: Vec<F::Ext> = vec![];
-        let query_points = (queries.iter())
-            .map(|q| match points.iter().position(|z| *z == q.point) {
-                Some(i) => i,
-                None => {
-                    points.push(q.point);
-                    points.len() - 1
+        let OpeningSets { points, sets } =
+            opening_sets(positions.iter().zip(queries).map(|(pos, q)| (*pos, q.point)));
+        let mut alphas = powers(alpha);
+        let sets = (sets.into_iter())
+            .map(|(set, polys)| {
+                let points: Vec<_> = set.iter().map(|p| points[*p]).collect();
+                let polys: Vec<_> =
+                    (polys.iter()).map(|queries| (queries, alphas.next().unwrap())).collect();
+                let mut differences: Vec<F::Ext> = (0..points.len())
+                    .map(|i| polys.iter().map(|(qs, alpha_j)| *alpha_j * queries[qs[i]].eval).sum())
+                    .collect();
+                for k in 1..points.len() {
+                    for i in (k..points.len()).rev() {
+                        let d: F::Ext = Option::from((points[i] - points[i - k]).invert())?;
+                        differences[i] = (differences[i] - differences[i - 1]) * d;
+                    }
                 }
+                let polys = polys.iter().map(|(qs, alpha_j)| (positions[qs[0]], *alpha_j));
+                Some(DeepSet {
+                    points,
+                    polys: polys.collect(),
+                    differences,
+                })
             })
-            .collect();
+            .collect::<Option<_>>()
+            .ok_or(Error::OpeningError)?;
         Ok(DeepQuotient {
             groups: groups.into_values().collect(),
-            positions,
-            points,
-            query_points,
-            evals: queries.iter().map(|q| q.eval).collect(),
-            alphas: powers(alpha).take(queries.len()).collect(),
+            sets,
         })
     }
 
@@ -665,14 +723,17 @@ impl<'com, F: WithExtension> DeepQuotient<'com, F> {
     /// polynomial `column` of `group` at `x`, or `None` if `x` is a queried
     /// point.
     pub(crate) fn eval(&self, x: F, value: impl Fn(usize, usize) -> F) -> Option<F::Ext> {
-        let mut numerators = vec![F::Ext::ZERO; self.points.len()];
-        for (j, (group, column)) in self.positions.iter().enumerate() {
-            let f = F::Ext::from(value(*group, *column));
-            numerators[self.query_points[j]] += self.alphas[j] * (f - self.evals[j]);
-        }
+        let x = F::Ext::from(x);
         let mut sum = F::Ext::ZERO;
-        for (num, z) in numerators.iter().zip(&self.points) {
-            sum += *num * Option::<F::Ext>::from((F::Ext::from(x) - z).invert())?;
+        for set in &self.sets {
+            // `N[x, z_0, ..., z_i] = (N[x, z_0, ..., z_{i-1}] - c_i) / (x - z_i)`.
+            let mut q: F::Ext = (set.polys.iter())
+                .map(|((group, column), alpha_j)| *alpha_j * F::Ext::from(value(*group, *column)))
+                .sum();
+            for (z, c) in set.points.iter().zip(&set.differences) {
+                q = (q - c) * Option::<F::Ext>::from((x - z).invert())?;
+            }
+            sum += q;
         }
         Some(sum)
     }

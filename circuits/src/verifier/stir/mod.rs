@@ -39,8 +39,9 @@ use midnight_proofs::{
     poly::{
         PolynomialLabel,
         fri::{
-            FriCommitment,
+            FriCommitment, OpeningSets,
             merkle::{Digest, MerkleHash, digest_elements, elements_digest, expand_multi_path},
+            opening_sets,
         },
         stir::StirPCS,
     },
@@ -353,19 +354,22 @@ impl StirChips {
     }
 }
 
-/// A point, and the queries at it with their power of `α`.
-type PointQueries = (AssignedExt<F>, Vec<(usize, AssignedExt<F>)>);
+/// The polynomials of an opening set of [`Deep`]: the indices of its points,
+/// the `(group, column)` of every polynomial with its power of `α`, and the
+/// negated divided differences `-N[z_0, ..., z_i]` of the evaluations of
+/// `N = Σ_j α^j f_j` at the points `z_i`.
+struct DeepSet {
+    points: Vec<usize>,
+    polys: Vec<((usize, usize), AssignedExt<F>)>,
+    neg_differences: Vec<AssignedExt<F>>,
+}
 
 /// The in-circuit view of the DEEP quotient of the queries, as in the
-/// off-circuit verifier.
+/// out-of-circuit verifier.
 struct Deep<'a> {
     groups: Vec<&'a StirCommitment>,
-    positions: Vec<(usize, usize)>,
-    /// The distinct points, and, at every point, the queries and their power
-    /// of `α`.
-    points: Vec<PointQueries>,
-    /// `Σ α^j f_j(z)` over the queries at every point `z`.
-    evals: Vec<AssignedExt<F>>,
+    points: Vec<AssignedExt<F>>,
+    sets: Vec<DeepSet>,
 }
 
 impl<'a> Deep<'a> {
@@ -374,6 +378,7 @@ impl<'a> Deep<'a> {
         chips: &StirChips,
         queries: &[StirQuery<'a>],
         alpha: &AssignedExt<F>,
+        guard: &mut StirGuard,
     ) -> Result<Self, Error> {
         let mut by_labels = BTreeMap::new();
         for q in queries {
@@ -388,28 +393,45 @@ impl<'a> Deep<'a> {
                     .ok_or(Error::Synthesis("a query label is not committed".into()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut points: Vec<PointQueries> = vec![];
+        let OpeningSets { points, sets } =
+            opening_sets(positions.iter().zip(queries).map(|(pos, q)| (*pos, q.point.0.clone())));
+        let points: Vec<_> = points.into_iter().map(AssignedExt).collect();
         let mut alpha_j = chips.ext.assign_fixed(l, E::ONE)?;
-        let mut evals: Vec<AssignedExt<F>> = vec![];
-        for (j, q) in queries.iter().enumerate() {
-            let i = match points.iter().position(|(z, _)| z.0 == q.point.0) {
-                Some(i) => i,
-                None => {
-                    points.push((q.point.clone(), vec![]));
-                    evals.push(chips.ext.assign_fixed(l, E::ZERO)?);
-                    points.len() - 1
+        let mut deep_sets = vec![];
+        for (set, polys) in sets {
+            let mut alphas = vec![];
+            for _ in &polys {
+                alphas.push(alpha_j.clone());
+                alpha_j = chips.mul(l, &alpha_j, alpha)?;
+            }
+            let mut differences = vec![];
+            for i in 0..set.len() {
+                let terms = (polys.iter().zip(&alphas))
+                    .map(|(qs, alpha_j)| chips.mul(l, alpha_j, &queries[qs[i]].eval))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let terms: Vec<_> = terms.into_iter().map(|t| (E::ONE, t)).collect();
+                differences.push(chips.ext.linear_combination(l, &terms, E::ZERO)?);
+            }
+            for k in 1..set.len() {
+                for i in (k..set.len()).rev() {
+                    let dz = chips.ext.sub(l, &points[set[i]], &points[set[i - k]])?;
+                    let inv = chips.inv_ext(l, &dz, guard)?;
+                    let dv = chips.ext.sub(l, &differences[i], &differences[i - 1])?;
+                    differences[i] = chips.mul(l, &dv, &inv)?;
                 }
-            };
-            let term = chips.mul(l, &alpha_j, &q.eval)?;
-            evals[i] = chips.ext.add(l, &evals[i], &term)?;
-            points[i].1.push((j, alpha_j.clone()));
-            alpha_j = chips.mul(l, &alpha_j, alpha)?;
+            }
+            deep_sets.push(DeepSet {
+                points: set,
+                polys: (polys.iter().map(|qs| positions[qs[0]])).zip(alphas).collect(),
+                neg_differences: (differences.iter())
+                    .map(|d| chips.ext.neg(l, d))
+                    .collect::<Result<_, _>>()?,
+            });
         }
         Ok(Deep {
             groups: by_labels.into_values().collect(),
-            positions,
             points,
-            evals,
+            sets: deep_sets,
         })
     }
 
@@ -423,25 +445,31 @@ impl<'a> Deep<'a> {
         rows: &[Vec<AssignedNative<F>>],
         guard: &mut StirGuard,
     ) -> Result<AssignedExt<F>, Error> {
+        let x_ext = chips.ext.embed(l, x)?;
+        let invs = (self.points.iter())
+            .map(|z| {
+                let denominator = chips.ext.sub(l, &x_ext, z)?;
+                chips.inv_ext(l, &denominator, guard)
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let zero = chips.native.assign_fixed(l, F::ZERO)?;
         let mut sum: Option<AssignedExt<F>> = None;
-        for ((z, at_z), eval) in self.points.iter().zip(&self.evals) {
-            // `Σ α^j f_j(x)` over the queries at `z`, minus their evaluation.
-            let terms: Vec<_> = (at_z.iter())
-                .map(|(j, alpha_j)| {
-                    let (g, c) = self.positions[*j];
-                    (alpha_j.clone(), rows[g][c].clone())
-                })
+        for set in &self.sets {
+            // `N[x, z_0, ..., z_i] = (N[x, z_0, ..., z_{i-1}] - c_i) / (x - z_i)`.
+            let terms: Vec<_> = (set.polys.iter())
+                .map(|((g, c), alpha_j)| (alpha_j.clone(), rows[*g][*c].clone()))
                 .collect();
-            let neg_eval = chips.ext.neg(l, eval)?;
-            let zero = chips.native.assign_fixed(l, F::ZERO)?;
-            let numerator = chips.poseidon.inner_product(l, &zero, &neg_eval, &terms)?;
-            let x_ext = chips.ext.embed(l, x)?;
-            let denominator = chips.ext.sub(l, &x_ext, z)?;
-            let inv = chips.inv_ext(l, &denominator, guard)?;
-            let term = chips.mul(l, &numerator, &inv)?;
+            let neg_c = &set.neg_differences;
+            let mut q = chips.poseidon.inner_product(l, &zero, &neg_c[0], &terms)?;
+            for (i, p) in set.points.iter().enumerate() {
+                if i > 0 {
+                    q = chips.ext.add(l, &q, &neg_c[i])?;
+                }
+                q = chips.mul(l, &q, &invs[*p])?;
+            }
             sum = Some(match sum {
-                Some(s) => chips.ext.add(l, &s, &term)?,
-                None => term,
+                Some(s) => chips.ext.add(l, &s, &q)?,
+                None => q,
             });
         }
         Ok(sum.expect("there is a query"))
@@ -883,7 +911,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
         let generator = native.assign_fixed(l, F::MULTIPLICATIVE_GENERATOR)?;
 
         let alpha = transcript.squeeze_challenge::<AssignedExt<F>>(l)?;
-        let deep = Deep::new(l, chips, queries, &alpha)?;
+        let deep = Deep::new(l, chips, queries, &alpha, &mut guard)?;
         let mut root = transcript.read::<StirCommitment>(l, chips, &[])?.root;
         let mut quotient: Option<(Quotient, Vec<AssignedNative<F>>)> = None;
         let mut degree = 1usize << k;
