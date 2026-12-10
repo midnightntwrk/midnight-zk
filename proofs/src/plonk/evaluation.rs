@@ -941,72 +941,74 @@ impl<F: PrimeField> Evaluator<F> {
             let first_set_permutation_product_coset = permutation_product_cosets.first().unwrap();
             let last_set_permutation_product_coset = permutation_product_cosets.last().unwrap();
 
-            // Permutation constraints
-            parallelize(&mut values, |values, start| {
-                let mut beta_term = omega.pow_vartime([start as u64, 0, 0, 0]);
-                for (i, value) in values.iter_mut().enumerate() {
-                    let idx = start + i;
-                    let r_next = get_rotation_idx(idx, 1, log_scale, log_n);
-                    let r_last = get_rotation_idx(idx, last_rotation.0, log_scale, log_n);
+            // The values of the permuted columns.
+            let columns: Vec<&[F]> = (p.columns.iter())
+                .map(|column| match column.column_type() {
+                    Any::Advice => &advice[column.index()].values[..],
+                    Any::Fixed => &fixed[column.index()].values[..],
+                    Any::Instance => &instance[column.index()].values[..],
+                })
+                .collect();
 
-                    // Enforce only for the first set.
-                    // l_0(X) * (1 - z_0(X)) = 0
-                    *value =
-                        *value * y + (one - first_set_permutation_product_coset[idx]) * l0[idx];
-                    // Enforce only for the last set.
-                    // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
-                    *value = *value * y
-                        + (last_set_permutation_product_coset[idx]
-                            * last_set_permutation_product_coset[idx]
-                            - last_set_permutation_product_coset[idx])
-                            * l_last[idx];
-                    // Except for the first set, enforce.
-                    // l_0(X) * (z_i(X) - z_{i-1}(\omega^(last) X)) = 0
-                    for set_idx in 0..num_sets {
-                        if set_idx != 0 {
+            // Permutation constraints, on blocks of rows, column by column.
+            const BLOCK: usize = 64;
+            parallelize(&mut values, |values, start| {
+                let mut left = [F::Ext::ZERO; BLOCK];
+                let mut right = [F::Ext::ZERO; BLOCK];
+                let mut delta = [F::Ext::ZERO; BLOCK];
+                for (b, block) in values.chunks_mut(BLOCK).enumerate() {
+                    let start = start + b * BLOCK;
+                    let len = block.len();
+                    let rows = move || (start..start + len).enumerate();
+                    let mut x = delta_start * omega.pow_vartime([start as u64]);
+                    for (i, idx) in rows() {
+                        let r_last = get_rotation_idx(idx, last_rotation.0, log_scale, log_n);
+                        let value = &mut block[i];
+                        // Enforce only for the first set.
+                        // l_0(X) * (1 - z_0(X)) = 0
+                        *value =
+                            *value * y + (one - first_set_permutation_product_coset[idx]) * l0[idx];
+                        // Enforce only for the last set.
+                        // l_last(X) * (z_l(X)^2 - z_l(X)) = 0
+                        let z_last = last_set_permutation_product_coset[idx];
+                        *value = *value * y + (z_last * z_last - z_last) * l_last[idx];
+                        // Except for the first set, enforce.
+                        // l_0(X) * (z_i(X) - z_{i-1}(\omega^(last) X)) = 0
+                        for set_idx in 1..num_sets {
                             *value = *value * y
                                 + (permutation_product_cosets[set_idx][idx]
                                     - permutation_product_cosets[set_idx - 1][r_last])
                                     * l0[idx];
                         }
+                        delta[i] = x;
+                        x *= omega;
                     }
                     // And for all the sets we enforce:
                     // (1 - (l_last(X) + l_blind(X))) * (
                     //   z_i(\omega X) \prod_j (p(X) + \beta s_j(X) + \gamma)
                     // - z_i(X) \prod_j (p(X) + \delta^j \beta X + \gamma)
                     // )
-                    let mut current_delta = delta_start * beta_term;
-                    for ((permutation_product_coset, columns), cosets) in permutation_product_cosets
+                    for ((z, columns), cosets) in permutation_product_cosets
                         .iter()
-                        .zip(p.columns.chunks(chunk_len))
+                        .zip(columns.chunks(chunk_len))
                         .zip(permutation_cosets.chunks(chunk_len))
                     {
-                        let mut left = permutation_product_coset[r_next];
-                        for (values, permutation) in columns
-                            .iter()
-                            .map(|&column| match column.column_type() {
-                                Any::Advice => &advice[column.index()],
-                                Any::Fixed => &fixed[column.index()],
-                                Any::Instance => &instance[column.index()],
-                            })
-                            .zip(cosets.iter())
-                        {
-                            left *= beta * permutation[idx] + gamma + F::Ext::from(values[idx]);
+                        for (i, idx) in rows() {
+                            left[i] = z[get_rotation_idx(idx, 1, log_scale, log_n)];
+                            right[i] = z[idx];
                         }
-
-                        let mut right = permutation_product_coset[idx];
-                        for values in columns.iter().map(|&column| match column.column_type() {
-                            Any::Advice => &advice[column.index()],
-                            Any::Fixed => &fixed[column.index()],
-                            Any::Instance => &instance[column.index()],
-                        }) {
-                            right *= current_delta + gamma + F::Ext::from(values[idx]);
-                            current_delta *= F::DELTA;
+                        for (column, sigma) in columns.iter().zip(cosets) {
+                            for (i, idx) in rows() {
+                                let v = gamma + F::Ext::from(column[idx]);
+                                left[i] *= v + beta * sigma[idx];
+                                right[i] *= v + delta[i];
+                                delta[i] *= F::DELTA;
+                            }
                         }
-
-                        *value = *value * y + (left - right) * l_active_row[idx];
+                        for (i, idx) in rows() {
+                            block[i] = block[i] * y + (left[i] - right[i]) * l_active_row[idx];
+                        }
                     }
-                    beta_term *= &omega;
                 }
             });
         }
