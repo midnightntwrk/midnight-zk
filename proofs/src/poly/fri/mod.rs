@@ -533,23 +533,27 @@ pub(crate) fn deep_quotient<F: WithExtension>(
     alpha: F::Ext,
     n: usize,
 ) -> Vec<F::Ext> {
-    let mut by_point: Vec<(F::Ext, Vec<F::Ext>)> = vec![];
+    let mut by_point: Vec<(F::Ext, Vec<_>)> = vec![];
     for (q, alpha_j) in queries.iter().zip(powers(alpha)) {
         let i = match by_point.iter().position(|(z, _)| *z == q.point) {
             Some(i) => i,
             None => {
-                by_point.push((q.point, vec![F::Ext::ZERO; n]));
+                by_point.push((q.point, vec![]));
                 by_point.len() - 1
             }
         };
-        let acc = &mut by_point[i].1;
-        acc.par_iter_mut()
-            .zip(q.poly().par_iter())
-            .for_each(|(a, c)| *a += alpha_j * *c);
+        by_point[i].1.push((alpha_j, q.poly().values.as_slice()));
     }
     let mut quotient = vec![F::Ext::ZERO; n];
-    for (z, numerator) in &by_point {
-        let q = kate_division(numerator, *z);
+    for (z, terms) in &by_point {
+        let mut numerator = vec![F::Ext::ZERO; n];
+        numerator.par_chunks_mut(1 << 10).enumerate().for_each(|(i, chunk)| {
+            for (alpha_j, poly) in terms {
+                let coeffs = &poly[i << 10..];
+                chunk.iter_mut().zip(coeffs).for_each(|(a, c)| *a += *alpha_j * *c);
+            }
+        });
+        let q = kate_division(&numerator, *z);
         quotient.par_iter_mut().zip(q.par_iter()).for_each(|(a, b)| *a += *b);
     }
     quotient
