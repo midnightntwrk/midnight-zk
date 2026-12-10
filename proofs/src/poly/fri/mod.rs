@@ -281,6 +281,19 @@ where
     H::hash_leaf(&coords.collect::<Vec<_>>())
 }
 
+/// The digests, as in [`hash_values`], of leaves holding `rows`, all of the
+/// same length.
+pub(crate) fn hash_rows<F, E, H>(rows: &[Vec<E>]) -> Vec<Digest>
+where
+    F: Field,
+    E: ExtensionField<F>,
+    H: MerkleHash<F>,
+{
+    let coords =
+        |row: &Vec<E>| row.iter().flat_map(|v| (0..E::DEGREE).map(|i| v.coord(i))).collect();
+    H::hash_leaves(&rows.iter().map(coords).collect::<Vec<_>>())
+}
+
 /// The Merkle tree of `columns`, with `width` rows per leaf.
 pub(crate) fn merkle_tree<F, E, H>(columns: &[Vec<E>], width: usize) -> MerkleTree
 where

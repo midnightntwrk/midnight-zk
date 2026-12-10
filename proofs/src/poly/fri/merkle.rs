@@ -219,6 +219,7 @@ pub fn expand_multi_path<F, H: MerkleHash<F>>(
         leaves.iter().enumerate().map(|(j, (i, d))| (*i, *d, vec![j])).collect();
     for _ in 0..depth {
         let mut parents = Vec::with_capacity(nodes.len());
+        let mut children = Vec::with_capacity(2 * nodes.len());
         let mut it = nodes.into_iter().peekable();
         while let Some((index, node, below)) = it.next() {
             let (left, right, mut below) = match it.peek() {
@@ -238,9 +239,11 @@ pub fn expand_multi_path<F, H: MerkleHash<F>>(
                 }
             };
             below.sort_unstable();
-            parents.push((index >> 1, H::hash_node(&left, &right), below));
+            children.extend([left, right]);
+            parents.push((index >> 1, below));
         }
-        nodes = parents;
+        let digests = H::hash_nodes(&children);
+        nodes = parents.into_iter().zip(digests).map(|((i, below), d)| (i, d, below)).collect();
     }
     match nodes.as_slice() {
         [(0, root, _)] => Some((*root, paths)),

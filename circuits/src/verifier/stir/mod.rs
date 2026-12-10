@@ -720,13 +720,14 @@ struct Opened<T> {
 
 /// Parses the openings of the leaves of `positions` (if known) and their
 /// multi-path, as written by the prover, and returns those of every position.
-/// `read_leaf` reads the values of a leaf.
+/// `read_leaf` reads the values of a leaf, and `coords` gives the elements
+/// of `F` its digest hashes.
 fn parse_openings<V: Clone, T: InCircuitTranscript<F>>(
     positions: &Option<Vec<usize>>,
     depth: u32,
     transcript: &mut T,
     mut read_leaf: impl FnMut(&mut T, usize) -> Vec<V>,
-    hash: impl Fn(&[V]) -> Digest,
+    coords: impl Fn(&[V]) -> Vec<F>,
 ) -> Vec<Opened<V>>
 where
     FriCommitment: Hashable<T::Hash>,
@@ -738,7 +739,8 @@ where
     distinct.sort_unstable();
     distinct.dedup();
     let values: Vec<Vec<V>> = distinct.iter().map(|p| read_leaf(transcript, *p)).collect();
-    let leaves: Vec<_> = distinct.iter().zip(&values).map(|(p, v)| (*p, hash(v))).collect();
+    let digests = P::hash_leaves(&values.iter().map(|v| coords(v)).collect::<Vec<_>>());
+    let leaves: Vec<_> = distinct.iter().copied().zip(digests).collect();
     let read_digest = || transcript.read_unabsorbed::<FriCommitment>().map(|c| *c.root());
     let paths = expand_multi_path::<F, P>(depth, &leaves, read_digest).map(|(_, paths)| paths);
     (positions.iter())
@@ -949,7 +951,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                                 .map(|_| t.read_unabsorbed::<F>().unwrap_or_default())
                                 .collect()
                         },
-                        <P as MerkleHash<F>>::hash_leaf,
+                        |v: &[F]| v.to_vec(),
                     );
                     for (j, b) in bits.iter().enumerate() {
                         let o = opened.get(j);
@@ -990,10 +992,7 @@ impl<const LOG_BLOWUP: u32, const LOG_FOLDING: u32, const POW_BITS: u32>
                         })
                         .collect()
                 },
-                |v: &[E]| {
-                    let coords: Vec<F> = v.iter().flat_map(|e| [e.c0, e.c1]).collect();
-                    <P as MerkleHash<F>>::hash_leaf(&coords)
-                },
+                |v: &[E]| v.iter().flat_map(|e| [e.c0, e.c1]).collect(),
             );
             let mut folds = vec![];
             let mut points = vec![];

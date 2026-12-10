@@ -46,7 +46,7 @@ use crate::{
         commitment::PolynomialCommitmentScheme,
         fri::{
             self, DeepQuotient, FriCommitment, FriGuard, FriParams, bit_reverse, commit,
-            commit_group, deep_quotient, deserialize_commitment, hash_values, lde_ext, leaf_values,
+            commit_group, deep_quotient, deserialize_commitment, hash_rows, lde_ext, leaf_values,
             merkle::{BATCH, Digest, MerkleHash, verify_multi_path},
             merkle_tree, prover_groups, read_commitment, read_digest, root_of_unity, sample_index,
             write_commitment, write_digest,
@@ -538,8 +538,7 @@ where
                         .map(|_| (0..width).map(|_| transcript.read_unabsorbed::<F>()).collect())
                         .collect::<io::Result<Vec<Vec<F>>>>()
                         .map_err(io_err)?;
-                    let hashed =
-                        positions.iter().zip(&rows).map(|(p, r)| (*p, hash_values::<F, F, H>(r)));
+                    let hashed = positions.iter().copied().zip(hash_rows::<F, F, H>(&rows));
                     let read = || read_sibling(transcript).ok();
                     if !verify_multi_path::<F, H>(&commitment.root, log_n, hashed.collect(), read) {
                         return Err(Error::OpeningError);
@@ -565,8 +564,7 @@ where
                     .map_err(io_err)?;
                 values.push(leaf_values);
             }
-            let hashed =
-                leaves.iter().zip(&values).map(|(l, v)| (*l, hash_values::<F, F::Ext, H>(v)));
+            let hashed = leaves.iter().copied().zip(hash_rows::<F, F::Ext, H>(&values));
             let read = || read_sibling(transcript).ok();
             if !verify_multi_path::<F, H>(&root, log_n - LOG_FOLDING, hashed.collect(), read) {
                 return Err(Error::OpeningError);
