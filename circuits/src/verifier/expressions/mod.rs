@@ -14,9 +14,11 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+    mem::discriminant,
 };
 
-use ff::Field;
+use ff::{Field, PrimeField};
 use midnight_proofs::{
     circuit::Layouter,
     plonk::{Error, Expression},
@@ -70,13 +72,13 @@ pub(crate) fn eval_expression<F: VerifierField>(
 
 /// [`eval_expression`] for every expression of `exprs`, computing every
 /// distinct product of theirs once.
-pub(crate) fn eval_expressions<F: VerifierField>(
+pub(crate) fn eval_expressions<'a, F: VerifierField>(
     layouter: &mut impl Layouter<F>,
     ext_chip: &F::ExtChip,
-    advice: &[F::AssignedExt],
-    fixed: &[F::AssignedExt],
-    instance: &[F::AssignedExt],
-    exprs: &[Expression<F>],
+    advice: &'a [F::AssignedExt],
+    fixed: &'a [F::AssignedExt],
+    instance: &'a [F::AssignedExt],
+    exprs: &'a [Expression<F>],
 ) -> Result<Vec<F::AssignedExt>, Error> {
     let evals = Evals {
         advice,
@@ -87,11 +89,11 @@ pub(crate) fn eval_expressions<F: VerifierField>(
     (exprs.iter()).map(|expr| eval_with(layouter, ext_chip, &evals, expr)).collect()
 }
 
-fn eval_with<F: VerifierField>(
+fn eval_with<'a, F: VerifierField>(
     layouter: &mut impl Layouter<F>,
     ext_chip: &F::ExtChip,
-    evals: &Evals<F>,
-    expr: &Expression<F>,
+    evals: &Evals<'a, F>,
+    expr: &'a Expression<F>,
 ) -> Result<F::AssignedExt, Error> {
     let mut terms = vec![];
     let mut constant = F::Ext::ZERO;
@@ -119,17 +121,43 @@ struct Evals<'a, F: VerifierField> {
     advice: &'a [F::AssignedExt],
     fixed: &'a [F::AssignedExt],
     instance: &'a [F::AssignedExt],
-    /// The products computed so far, by the identifier of their expression.
-    products: RefCell<HashMap<String, Product<F>>>,
+    /// The products computed so far, by their expression.
+    products: RefCell<HashMap<Key<'a, F>, Product<F>>>,
+}
+
+/// An expression as a key of [`Evals::products`], hashed by its structure.
+#[derive(PartialEq, Eq)]
+struct Key<'a, F: Field>(&'a Expression<F>);
+
+impl<F: PrimeField> Hash for Key<'_, F> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        discriminant(self.0).hash(state);
+        match self.0 {
+            Expression::Constant(k) => k.to_repr().as_ref().hash(state),
+            Expression::Selector(s) => s.index().hash(state),
+            Expression::Fixed(q) => q.index().hash(state),
+            Expression::Advice(q) => q.index.hash(state),
+            Expression::Instance(q) => q.index.hash(state),
+            Expression::Negated(e) => Key(&**e).hash(state),
+            Expression::Sum(a, b) | Expression::Product(a, b) => {
+                Key(&**a).hash(state);
+                Key(&**b).hash(state);
+            }
+            Expression::Scaled(e, k) => {
+                Key(&**e).hash(state);
+                k.to_repr().as_ref().hash(state);
+            }
+        }
+    }
 }
 
 /// Adds `coeff * expr` to the linear combination `sum terms + constant`.
 #[allow(clippy::too_many_arguments)]
-fn add_terms<F: VerifierField>(
+fn add_terms<'a, F: VerifierField>(
     layouter: &mut impl Layouter<F>,
     ext_chip: &F::ExtChip,
-    evals: &Evals<F>,
-    expr: &Expression<F>,
+    evals: &Evals<'a, F>,
+    expr: &'a Expression<F>,
     coeff: F::Ext,
     terms: &mut Vec<(F::Ext, F::AssignedExt)>,
     constant: &mut F::Ext,
@@ -147,8 +175,7 @@ fn add_terms<F: VerifierField>(
             add(e2, coeff, terms, constant)?;
         }
         Expression::Product(..) => {
-            let id = expr.identifier();
-            let cached = evals.products.borrow().get(&id).cloned();
+            let cached = evals.products.borrow().get(&Key(expr)).cloned();
             let (scale, product) = match cached {
                 Some(cached) => cached,
                 None => {
@@ -159,7 +186,7 @@ fn add_terms<F: VerifierField>(
                         true => None,
                         false => Some(ext_chip.mul_many(layouter, &factors)?),
                     };
-                    evals.products.borrow_mut().insert(id, (scale, product.clone()));
+                    evals.products.borrow_mut().insert(Key(expr), (scale, product.clone()));
                     (scale, product)
                 }
             };
@@ -182,11 +209,11 @@ fn add_terms<F: VerifierField>(
 /// `scale`, and the non-constant ones are pushed to `factors`. Sums are not
 /// expanded: each of them is evaluated (as a linear combination) into a
 /// single factor.
-fn add_factors<F: VerifierField>(
+fn add_factors<'a, F: VerifierField>(
     layouter: &mut impl Layouter<F>,
     ext_chip: &F::ExtChip,
-    evals: &Evals<F>,
-    expr: &Expression<F>,
+    evals: &Evals<'a, F>,
+    expr: &'a Expression<F>,
     scale: &mut F::Ext,
     factors: &mut Vec<F::AssignedExt>,
 ) -> Result<(), Error> {
