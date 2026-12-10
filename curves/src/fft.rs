@@ -4,6 +4,8 @@ use ff::Field;
 use group::{GroupOpsOwned, ScalarMulOwned};
 
 use crate::bls12_381::Fq;
+#[cfg(all(target_arch = "x86_64", any(test, feature = "dev-curves")))]
+use crate::goldilocks::Goldilocks;
 pub use crate::{CurveAffine, CurveExt};
 
 /// This represents an element of a group with basic operations that can be
@@ -166,7 +168,21 @@ fn recursive_dif_pruned<Scalar: Field, G: FftGroup<Scalar>>(
 
     let h = n / 2;
 
-    if nz <= h {
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "dev-curves")))]
+    if h.is_multiple_of(8)
+        && nz.is_multiple_of(8)
+        && TypeId::of::<G>() == TypeId::of::<Goldilocks>()
+        && TypeId::of::<Scalar>() == TypeId::of::<Goldilocks>()
+        && std::is_x86_feature_detected!("avx512f")
+    {
+        // SAFETY: G == Scalar == Goldilocks verified by TypeId, and AVX-512 is
+        // available.
+        unsafe {
+            let a = &mut *(a as *mut [G] as *mut [Goldilocks]);
+            let tw = &*(tw as *const [Scalar] as *const [Goldilocks]);
+            dif_level_x8(a, h, tc, tw, nz);
+        }
+    } else if nz <= h {
         // Right half is entirely zero. The GS butterfly (a, 0; tw) simplifies
         // to (a, a·tw): the low half keeps a[i], the high half becomes a[i]·tw.
         // The tail of the left half stays zero.
@@ -192,6 +208,43 @@ fn recursive_dif_pruned<Scalar: Field, G: FftGroup<Scalar>>(
         || recursive_dif_pruned(left, h, tc * 2, tw, child_nz),
         || recursive_dif_pruned(right, h, tc * 2, tw, child_nz),
     );
+}
+
+/// The butterflies of a level of [`recursive_dif_pruned`] on Goldilocks, 8 at
+/// once with AVX-512, for `h` and `nz` multiples of 8.
+#[cfg(all(target_arch = "x86_64", any(test, feature = "dev-curves")))]
+#[target_feature(enable = "avx512f")]
+unsafe fn dif_level_x8(a: &mut [Goldilocks], h: usize, tc: usize, tw: &[Goldilocks], nz: usize) {
+    use core::arch::x86_64::*;
+
+    use crate::goldilocks::avx512::{add, mul, sub};
+    let p = a.as_mut_ptr() as *mut i64;
+    let t = tw.as_ptr() as *const i64;
+    let steps = _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0);
+    let steps = _mm512_mul_epu32(steps, _mm512_set1_epi64(tc as i64));
+    // SAFETY: the indices are below `nz <= n` or `2h = n` for `a`, and the
+    // twiddle indices below `h tc <= tw.len()`.
+    unsafe {
+        let mut idx = steps;
+        let step = _mm512_set1_epi64((8 * tc) as i64);
+        if nz <= h {
+            for i in (0..nz).step_by(8) {
+                let w = _mm512_i64gather_epi64::<8>(idx, t);
+                let x = _mm512_loadu_si512(p.add(i).cast());
+                _mm512_storeu_si512(p.add(i + h).cast(), mul(x, w));
+                idx = _mm512_add_epi64(idx, step);
+            }
+        } else {
+            for i in (0..h).step_by(8) {
+                let w = _mm512_i64gather_epi64::<8>(idx, t);
+                let x = _mm512_loadu_si512(p.add(i).cast());
+                let y = _mm512_loadu_si512(p.add(i + h).cast());
+                _mm512_storeu_si512(p.add(i).cast(), add(x, y));
+                _mm512_storeu_si512(p.add(i + h).cast(), mul(sub(x, y), w));
+                idx = _mm512_add_epi64(idx, step);
+            }
+        }
+    }
 }
 
 /// In-place Gentleman-Sande butterfly on `a\[i\]` and `a\[j\]` with twiddle
@@ -254,5 +307,31 @@ pub fn recursive_butterfly_arithmetic<Scalar: Field, G: FftGroup<Scalar>>(
             *a += &t;
             *b -= &t;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ff::{Field, PrimeField};
+    use rand_core::OsRng;
+
+    use super::*;
+    use crate::goldilocks::Goldilocks;
+
+    /// The pruned DIF FFT agrees with the radix-2 FFT, for every number of
+    /// non-zero coefficients.
+    #[test]
+    fn test_fft_coeff_to_extended() {
+        let log_n = 8;
+        let omega = Goldilocks::ROOT_OF_UNITY.pow_vartime([1u64 << (Goldilocks::S - log_n)]);
+        let twiddles = compute_twiddles(&omega, log_n);
+        for n_real in [1, 4, 8, 32, 256] {
+            let mut a = vec![Goldilocks::ZERO; 1 << log_n];
+            a[..n_real].iter_mut().for_each(|x| *x = Goldilocks::random(OsRng));
+            let mut expected = a.clone();
+            best_fft_with_twiddles(&mut expected, &twiddles, log_n);
+            fft_coeff_to_extended(&mut a, &twiddles, log_n, n_real);
+            assert_eq!(a, expected);
+        }
     }
 }
