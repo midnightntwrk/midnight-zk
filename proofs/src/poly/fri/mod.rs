@@ -618,7 +618,7 @@ pub fn opening_sets<K: PartialEq, Z: PartialEq>(
 /// The coefficients of `Σ_S Σ_{j ∈ S} α^j (f_j(X) - L_j(X)) / Z_S(X)` over the
 /// [`opening_sets`] `S` of the queries, where `L_j` interpolates `f_j` on the
 /// points of `S`, `Z_S` vanishes on them, and `j` counts the polynomials of
-/// every set in turn. All polynomials have length `n`.
+/// every set in turn, downwards within a set. All polynomials have length `n`.
 pub(crate) fn deep_quotient<F: WithExtension>(
     queries: &[ProverQuery<F>],
     alpha: F::Ext,
@@ -629,9 +629,9 @@ pub(crate) fn deep_quotient<F: WithExtension>(
     let mut alphas = powers(alpha);
     let mut quotient = vec![F::Ext::ZERO; n];
     for (set, polys) in &sets {
-        let terms: Vec<_> = (polys.iter())
-            .map(|queries| (alphas.next().unwrap(), queries[0]))
-            .map(|(alpha_j, j)| (alpha_j, queries[j].poly().values.as_slice()))
+        let set_alphas: Vec<_> = alphas.by_ref().take(polys.len()).collect();
+        let terms: Vec<_> = (polys.iter().zip(set_alphas.into_iter().rev()))
+            .map(|(qs, alpha_j)| (alpha_j, queries[qs[0]].poly().values.as_slice()))
             .collect();
         let mut numerator = vec![F::Ext::ZERO; n];
         numerator.par_chunks_mut(1 << 10).enumerate().for_each(|(i, chunk)| {
@@ -693,8 +693,8 @@ impl<'com, F: WithExtension> DeepQuotient<'com, F> {
         let sets = (sets.into_iter())
             .map(|(set, polys)| {
                 let points: Vec<_> = set.iter().map(|p| points[*p]).collect();
-                let polys: Vec<_> =
-                    (polys.iter()).map(|queries| (queries, alphas.next().unwrap())).collect();
+                let set_alphas: Vec<_> = alphas.by_ref().take(polys.len()).collect();
+                let polys: Vec<_> = polys.iter().zip(set_alphas.into_iter().rev()).collect();
                 let mut differences: Vec<F::Ext> = (0..points.len())
                     .map(|i| polys.iter().map(|(qs, alpha_j)| *alpha_j * queries[qs[i]].eval).sum())
                     .collect();

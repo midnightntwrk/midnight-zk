@@ -355,12 +355,13 @@ impl StirChips {
 }
 
 /// The polynomials of an opening set of [`Deep`]: the indices of its points,
-/// the `(group, column)` of every polynomial with its power of `α`, and the
-/// negated divided differences `-N[z_0, ..., z_i]` of the evaluations of
-/// `N = Σ_j α^j f_j` at the points `z_i`.
+/// the `(group, column)` of every polynomial, the power of `α` of the last
+/// one, and the negated divided differences `-N[z_0, ..., z_i]` of the
+/// evaluations of `N = Σ_j α^j f_j` at the points `z_i`.
 struct DeepSet {
     points: Vec<usize>,
-    polys: Vec<((usize, usize), AssignedExt<F>)>,
+    polys: Vec<(usize, usize)>,
+    scale: AssignedExt<F>,
     neg_differences: Vec<AssignedExt<F>>,
 }
 
@@ -368,6 +369,7 @@ struct DeepSet {
 /// out-of-circuit verifier.
 struct Deep<'a> {
     groups: Vec<&'a StirCommitment>,
+    alpha: AssignedExt<F>,
     points: Vec<AssignedExt<F>>,
     sets: Vec<DeepSet>,
 }
@@ -404,6 +406,7 @@ impl<'a> Deep<'a> {
                 alphas.push(alpha_j.clone());
                 alpha_j = chips.mul(l, &alpha_j, alpha)?;
             }
+            alphas.reverse();
             let mut differences = vec![];
             for i in 0..set.len() {
                 let terms = (polys.iter().zip(&alphas))
@@ -422,7 +425,8 @@ impl<'a> Deep<'a> {
             }
             deep_sets.push(DeepSet {
                 points: set,
-                polys: (polys.iter().map(|qs| positions[qs[0]])).zip(alphas).collect(),
+                polys: polys.iter().map(|qs| positions[qs[0]]).collect(),
+                scale: alphas.pop().expect("an opening set has a polynomial"),
                 neg_differences: (differences.iter())
                     .map(|d| chips.ext.neg(l, d))
                     .collect::<Result<_, _>>()?,
@@ -430,6 +434,7 @@ impl<'a> Deep<'a> {
         }
         Ok(Deep {
             groups: by_labels.into_values().collect(),
+            alpha: alpha.clone(),
             points,
             sets: deep_sets,
         })
@@ -456,15 +461,11 @@ impl<'a> Deep<'a> {
         let mut sum: Option<AssignedExt<F>> = None;
         for set in &self.sets {
             // `N[x, z_0, ..., z_i] = (N[x, z_0, ..., z_{i-1}] - c_i) / (x - z_i)`.
-            let terms: Vec<_> = (set.polys.iter())
-                .map(|((g, c), alpha_j)| (alpha_j.clone(), rows[*g][*c].clone()))
-                .collect();
-            let neg_c = &set.neg_differences;
-            let mut q = chips.poseidon.inner_product(l, &zero, &neg_c[0], &terms)?;
-            for (i, p) in set.points.iter().enumerate() {
-                if i > 0 {
-                    q = chips.ext.add(l, &q, &neg_c[i])?;
-                }
+            let coeffs: Vec<_> = set.polys.iter().map(|(g, c)| rows[*g][*c].clone()).collect();
+            let q = chips.poseidon.ext_horner(l, &zero, &self.alpha, &coeffs)?;
+            let mut q = chips.mul(l, &q, &set.scale)?;
+            for (p, neg_c) in set.points.iter().zip(&set.neg_differences) {
+                q = chips.ext.add(l, &q, neg_c)?;
                 q = chips.mul(l, &q, &invs[*p])?;
             }
             sum = Some(match sum {

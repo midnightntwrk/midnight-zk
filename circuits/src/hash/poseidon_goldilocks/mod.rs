@@ -26,9 +26,9 @@
 //! The columns of the chip also hold the rows of other gates: Merkle paths, in
 //! which the input of a permutation is the swap of the first elements of the
 //! previous row and of a sibling held in the free cells of its second row,
-//! rows of inner products between elements of the extension and of the native
-//! field, products in the extension, and Horner evaluations of polynomials over
-//! the extension at native points.
+//! Horner evaluations of native polynomials at points of the extension,
+//! products in the extension, and Horner evaluations of polynomials over the
+//! extension at native points.
 
 mod sponge;
 
@@ -55,8 +55,17 @@ use crate::{
     types::{AssignedBit, InnerValue},
 };
 
-/// The number of terms of an inner product per row.
-const INNER_PRODUCT_TERMS: usize = 10;
+/// The number of groups of coefficients per row of a Horner evaluation at a
+/// point of the extension, and the number of coefficients of a group.
+const EXT_HORNER_GROUPS: usize = 4;
+const EXT_HORNER_TERMS: usize = 6;
+
+/// The column of the coefficient `j` of group `g` in a row of a Horner
+/// evaluation at a point of the extension; `j = EXT_HORNER_TERMS` gives the
+/// accumulator after the group.
+fn ext_horner_column(g: usize, j: usize) -> usize {
+    4 + (EXT_HORNER_TERMS + 2) * g + j
+}
 
 /// The coordinate `i` of `x`.
 fn coord(x: E, i: usize) -> F {
@@ -239,7 +248,7 @@ pub struct PoseidonGoldilocksConfig {
     advice: [Column<Advice>; NB_POSEIDON_COLS],
     selector: Selector,
     swap: Selector,
-    inner_product: Selector,
+    ext_horner: Selector,
     ext_mul: ExtMulConfig,
     horner: Selector,
     quotient: Selector,
@@ -271,7 +280,9 @@ impl PoseidonGoldilocksChip {
         advice: [Column<Advice>; NB_POSEIDON_COLS],
     ) -> PoseidonGoldilocksConfig {
         let copied = horner_column(HORNER_POLYS - 1, HORNER_TERMS - 1, 1) + 1;
-        let copied = copied.max(2 + LINEAR_FACTOR_SLOTS).max(2 + 3 * INNER_PRODUCT_TERMS);
+        let copied = copied
+            .max(2 + LINEAR_FACTOR_SLOTS)
+            .max(ext_horner_column(EXT_HORNER_GROUPS - 1, EXT_HORNER_TERMS));
         let copied = copied.max(FOLD_FIRST + 1);
         advice[..copied.max(WIDTH)].iter().for_each(|c| meta.enable_equality(*c));
         meta.enable_equality(advice[SIBLING_COL + 4]);
@@ -313,21 +324,46 @@ impl PoseidonGoldilocksChip {
             Constraints::with_selector(swap, ids)
         });
 
-        // An accumulator `acc`, then terms `(e_j, f_j)`, then `acc + Σ e_j f_j` on
-        // the next row, coordinate by coordinate.
-        let inner_product = meta.selector();
-        meta.create_gate("inner product", |meta| {
-            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
-            let ids = (0..2).map(|i| {
-                let terms = (0..INNER_PRODUCT_TERMS)
-                    .map(|j| cur[2 + 3 * j + i].clone() * cur[4 + 3 * j].clone());
-                next[i].clone() - terms.fold(cur[i].clone(), |acc, t| acc + t)
-            });
-            Constraints::with_selector(inner_product, ids.collect::<Vec<_>>())
-        });
         let ext_mul = ExtMulConfig::configure(meta, &advice[..EXT_MUL_SLOTS * 6]);
         let x: E = ExtensionField::<F>::from_coords(&[F::ZERO, F::ONE]);
         let w = coord(x.square(), 0);
+        let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
+            [
+                a[0].clone() * b[0].clone() + a[1].clone() * b[1].clone() * w,
+                a[0].clone() * b[1].clone() + a[1].clone() * b[0].clone(),
+            ]
+        };
+
+        // An accumulator `acc` and a point `α` in the extension, then groups
+        // of coefficients `c_1, c_2, ...`, each followed by
+        // `(((acc α + c_1) α + c_2) α + ...)`, the accumulator of the next
+        // group; that of the last group is on the next row.
+        let ext_horner = meta.selector();
+        meta.create_gate("Horner in the extension", |meta| {
+            let [cur, next] = [0, 1].map(|rot| advice.map(|c| meta.query_advice(c, Rotation(rot))));
+            let alpha = [cur[2].clone(), cur[3].clone()];
+            let mut acc = [cur[0].clone(), cur[1].clone()];
+            let mut ids = vec![];
+            for g in 0..EXT_HORNER_GROUPS {
+                for j in 0..EXT_HORNER_TERMS {
+                    let [c0, c1] = mul(acc, alpha.clone());
+                    acc = [c0 + cur[ext_horner_column(g, j)].clone(), c1];
+                }
+                let out = match g + 1 < EXT_HORNER_GROUPS {
+                    true => ext_horner_column(g, EXT_HORNER_TERMS),
+                    false => 0,
+                };
+                let row = if g + 1 < EXT_HORNER_GROUPS {
+                    &cur
+                } else {
+                    &next
+                };
+                let out = [row[out].clone(), row[out + 1].clone()];
+                ids.extend(out.iter().zip(&acc).map(|(o, a)| o.clone() - a.clone()));
+                acc = out;
+            }
+            Constraints::with_selector(ext_horner, ids)
+        });
 
         // A point `x`, and per polynomial an accumulator `acc` and coefficients
         // `c_1, c_2, ...`, then `(((acc x + c_1) x + c_2) x + ...)` on the next
@@ -355,12 +391,6 @@ impl PoseidonGoldilocksChip {
                 (0..23).map(|i| meta.query_advice(advice[i], Rotation::cur())).collect();
             let ext = |i: usize| [c[i].clone(), c[i + 1].clone()];
             let one = || Expression::Constant(F::ONE);
-            let mul = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
-                [
-                    a[0].clone() * b[0].clone() + a[1].clone() * b[1].clone() * w,
-                    a[0].clone() * b[1].clone() + a[1].clone() * b[0].clone(),
-                ]
-            };
             let add = |a: [Expression<F>; 2], b: [Expression<F>; 2]| {
                 [a[0].clone() + b[0].clone(), a[1].clone() + b[1].clone()]
             };
@@ -524,7 +554,7 @@ impl PoseidonGoldilocksChip {
             advice,
             selector,
             swap,
-            inner_product,
+            ext_horner,
             ext_mul,
             horner,
             quotient,
@@ -649,60 +679,57 @@ impl PoseidonGoldilocksChip {
         )
     }
 
-    /// `acc + Σ e_j f_j` over the `terms` `(e_j, f_j)`, where `zero` is a cell
-    /// constrained to zero.
-    pub fn inner_product(
+    /// `Σ_j α^{n-1-j} c_j` over the `n` coefficients `c_j`, where `zero` is a
+    /// cell constrained to zero.
+    pub fn ext_horner(
         &self,
         layouter: &mut impl Layouter<F>,
         zero: &AssignedNative<F>,
-        acc: &AssignedExt<F>,
-        terms: &[(AssignedExt<F>, AssignedNative<F>)],
+        alpha: &AssignedExt<F>,
+        coeffs: &[AssignedNative<F>],
     ) -> Result<AssignedExt<F>, Error> {
         let config = &self.config;
+        let per_row = EXT_HORNER_GROUPS * EXT_HORNER_TERMS;
+        let padding = (per_row - coeffs.len() % per_row) % per_row;
+        let coeffs: Vec<_> = std::iter::repeat_n(zero, padding).chain(coeffs).collect();
+        let alpha_v = alpha.0[0]
+            .value()
+            .zip(alpha.0[1].value())
+            .map(|(a, b)| E::from_coords(&[*a, *b]));
         layouter.assign_region(
-            || "inner product",
+            || "Horner in the extension",
             |mut region| {
-                let mut acc = acc.clone();
-                for (k, i) in [0, 1].iter().enumerate() {
-                    acc.0[k].copy_advice(|| "acc", &mut region, config.advice[*i], 0)?;
-                }
-                for (row, chunk) in terms.chunks(INNER_PRODUCT_TERMS).enumerate() {
-                    config.inner_product.enable(&mut region, row)?;
-                    for j in 0..INNER_PRODUCT_TERMS {
-                        let cols = [2, 3].map(|i| config.advice[i + 3 * j]);
-                        // A padding term is `(0, 0)`, of `f` constrained to zero.
-                        let f = match chunk.get(j) {
-                            Some((e, f)) => {
-                                for (e_i, col) in e.0.iter().zip(cols) {
-                                    e_i.copy_advice(|| "e", &mut region, col, row)?;
-                                }
-                                f
-                            }
-                            None => {
-                                for col in cols {
-                                    region.assign_advice(
-                                        || "e",
-                                        col,
-                                        row,
-                                        || Value::known(F::ZERO),
-                                    )?;
-                                }
-                                zero
-                            }
-                        };
-                        f.copy_advice(|| "f", &mut region, config.advice[4 + 3 * j], row)?;
+                let mut acc: Vec<_> = (0..2)
+                    .map(|i| zero.copy_advice(|| "acc", &mut region, config.advice[i], 0))
+                    .collect::<Result<_, _>>()?;
+                let mut v = Value::known(E::ZERO);
+                for (row, chunk) in coeffs.chunks(per_row).enumerate() {
+                    config.ext_horner.enable(&mut region, row)?;
+                    for (i, a) in alpha.0.iter().enumerate() {
+                        a.copy_advice(|| "α", &mut region, config.advice[2 + i], row)?;
                     }
-                    let next = (0..2).map(|i| {
-                        let terms = chunk.iter().map(|(e, f)| e.0[i].value().copied() * f.value());
-                        let v = terms.fold(acc.0[i].value().copied(), |a, t| a + t);
-                        region.assign_advice(|| "acc", config.advice[i], row + 1, || v)
-                    });
-                    acc = AssignedExt(
-                        next.map(|c| c.map(AssignedNative::from_cell))
-                            .collect::<Result<Vec<_>, Error>>()?,
-                    );
+                    for (g, group) in chunk.chunks(EXT_HORNER_TERMS).enumerate() {
+                        for (j, c) in group.iter().enumerate() {
+                            let col = config.advice[ext_horner_column(g, j)];
+                            c.copy_advice(|| "c", &mut region, col, row)?;
+                            v = v * alpha_v + c.value().map(|c| E::from_coords(&[*c, F::ZERO]));
+                        }
+                        let (col, at) = match g + 1 < EXT_HORNER_GROUPS {
+                            true => (ext_horner_column(g, EXT_HORNER_TERMS), row),
+                            false => (0, row + 1),
+                        };
+                        acc = (0..2)
+                            .map(|i| {
+                                let c = v.map(|v| coord(v, i));
+                                let col = config.advice[col + i];
+                                region
+                                    .assign_advice(|| "acc", col, at, || c)
+                                    .map(AssignedNative::from_cell)
+                            })
+                            .collect::<Result<_, _>>()?;
+                    }
                 }
-                Ok(acc)
+                Ok(AssignedExt(acc))
             },
         )
     }
