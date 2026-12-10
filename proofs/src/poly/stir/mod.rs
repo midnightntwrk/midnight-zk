@@ -32,7 +32,6 @@ use std::{
     hash::Hash,
     io::{self, Read},
     marker::PhantomData,
-    ops::Range,
 };
 
 use blake2b_simd::State as Blake2bState;
@@ -354,9 +353,8 @@ where
     fn extended_evaluations(
         domain: &EvaluationDomain<F>,
         polynomials: &[Polynomial<F, Coeff>],
-        range: Range<usize>,
     ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
-        fri::extended_evaluations::<F, H>(domain, polynomials, range, LOG_BLOWUP, 1)
+        fri::extended_evaluations::<F, H>(domain, polynomials, LOG_BLOWUP, 1)
     }
 
     fn read_commitment<T>(

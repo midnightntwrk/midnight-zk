@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, marker::PhantomData, ops::Range};
+use std::{collections::BTreeMap, marker::PhantomData};
 
 use ff::PrimeField;
 use midnight_curves::ff_ext::{ExtensionField, WithExtension};
@@ -44,12 +44,6 @@ impl<F: PrimeField, B: PolynomialRepresentation> Committed<F, B> {
     /// Panics if `labels` is not a run of consecutive labels of the group, in
     /// their `Ord` order.
     pub(crate) fn polys_of(&self, labels: &[PolynomialLabel]) -> &[Polynomial<F, B>] {
-        &self.polys[self.range_of(labels)]
-    }
-
-    /// The positions in the group of the polynomials under `labels`, as in
-    /// [`Self::polys_of`].
-    fn range_of(&self, labels: &[PolynomialLabel]) -> Range<usize> {
         let start = match labels.first() {
             Some(first) => self.labels.binary_search(first).unwrap_or(self.labels.len()),
             None => 0,
@@ -59,27 +53,27 @@ impl<F: PrimeField, B: PolynomialRepresentation> Committed<F, B> {
             end <= self.labels.len() && self.labels[start..end] == *labels,
             "the labels are not a run of consecutive labels of the group"
         );
-        start..end
+        &self.polys[start..end]
     }
 }
 
 impl<F: WithExtension> Committed<F, Coeff> {
-    /// The polynomials of [`Self::polys_of`] on the extended coset, taken from
-    /// the commitment if `PCS` kept them.
-    pub(crate) fn extended_of<PCS: PolynomialCommitmentScheme<F>>(
+    /// The group on the extended coset, its evaluations taken from the
+    /// commitment if `PCS` kept them.
+    pub(crate) fn extended<PCS: PolynomialCommitmentScheme<F>>(
         &self,
         fft_domain: &FftDomain<F>,
-        labels: &[PolynomialLabel],
-    ) -> Vec<Polynomial<F, ExtendedLagrangeCoeff>> {
-        let range = self.range_of(labels);
-        PCS::extended_evaluations(fft_domain.domain(), &self.polys, range.clone()).unwrap_or_else(
-            || {
-                self.polys[range]
-                    .par_iter()
+    ) -> Committed<F, ExtendedLagrangeCoeff> {
+        let polys =
+            PCS::extended_evaluations(fft_domain.domain(), &self.polys).unwrap_or_else(|| {
+                (self.polys.par_iter())
                     .map(|p| fft_domain.coeff_to_extended(p.clone()))
                     .collect()
-            },
-        )
+            });
+        Committed {
+            labels: self.labels.clone(),
+            polys,
+        }
     }
 }
 

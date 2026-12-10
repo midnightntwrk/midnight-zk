@@ -4,7 +4,6 @@ use std::{
     fmt::Debug,
     hash::Hash,
     io::{self, Read},
-    ops::Range,
 };
 
 use midnight_curves::ff_ext::WithExtension;
@@ -67,14 +66,12 @@ pub trait PolynomialCommitmentScheme<F: WithExtension>: Clone + Debug {
         labels: &[PolynomialLabel],
     ) -> Self::Commitment;
 
-    /// The evaluations on the extended coset of `domain` of the polynomials
-    /// `polynomials[range]`, if the scheme kept them when
-    /// [`commit_many`](Self::commit_many) committed to `polynomials` as one
-    /// group.
+    /// The evaluations on the extended coset of `domain` of `polynomials`, if
+    /// the scheme kept them when [`commit_many`](Self::commit_many) committed
+    /// to them as one group.
     fn extended_evaluations(
         _domain: &EvaluationDomain<F>,
         _polynomials: &[Polynomial<F, Coeff>],
-        _range: Range<usize>,
     ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
         None
     }

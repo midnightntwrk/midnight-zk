@@ -8,7 +8,7 @@ use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterato
 use super::{ConstraintSystem, Expression};
 use crate::{
     plonk::{Any, argument},
-    poly::{Coeff, FftDomain, Polynomial, PolynomialLabel, PolynomialRepresentation, Rotation},
+    poly::{FftDomain, Polynomial, PolynomialLabel, PolynomialRepresentation, Rotation},
     utils::arithmetic::parallelize,
 };
 
@@ -872,8 +872,8 @@ impl<F: PrimeField> Evaluator<F> {
         gamma: F::Ext,
         theta: F::Ext,
         trash_challenge: F::Ext,
-        phase1_committed: &argument::prover::Committed<F, Coeff>,
-        phase2_committed: &argument::prover::Committed<F, Coeff>,
+        phase1: &argument::prover::Committed<F, B>,
+        phase2: &argument::prover::Committed<F, B>,
         l0: &Polynomial<F, B>,
         l_last: &Polynomial<F, B>,
         l_active_row: &Polynomial<F, B>,
@@ -900,10 +900,8 @@ impl<F: PrimeField> Evaluator<F> {
         let phase2_poly = |label: PolynomialLabel| {
             let coords: Vec<Polynomial<F, B>> = (argument::coordinates::<F>(label).iter())
                 .map(|label| {
-                    let poly = phase2_committed
-                        .poly(label)
-                        .expect("the phase-2 group has a polynomial for each label");
-                    B::coeff_to_self(fft_domain, poly.clone())
+                    let poly = phase2.poly(label);
+                    poly.expect("the phase-2 group has a polynomial for each label").clone()
                 })
                 .collect();
             argument::prover::join::<F, B>(&coords)
@@ -1023,14 +1021,10 @@ impl<F: PrimeField> Evaluator<F> {
             .collect::<Vec<_>>()
             .par_iter()
             .map(|(argument_index, lookup)| {
-                let multiplicities_poly = phase1_committed
+                let multiplicities_coset = phase1
                     .poly(&PolynomialLabel::LogupMultiplicities(*argument_index))
-                    .unwrap();
-
-                // Compute cosets
-
-                let multiplicities_coset =
-                    B::coeff_to_self(fft_domain, multiplicities_poly.clone());
+                    .unwrap()
+                    .clone();
 
                 let helper_cosets: Vec<_> = (0..lookup.input_expression_chunks.len())
                     .map(|j| phase2_poly(PolynomialLabel::LogupHelper(*argument_index, j)))

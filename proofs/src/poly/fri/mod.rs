@@ -23,7 +23,6 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     marker::PhantomData,
-    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -339,13 +338,11 @@ fn cached_group<F: PrimeField>(key: u64) -> Option<Arc<CommittedGroup<F>>> {
 }
 
 /// The evaluations, for [`PolynomialCommitmentScheme::extended_evaluations`],
-/// of `polynomials[range]` taken from the [`COMMITTED`] group of
-/// `polynomials`, committed on a domain of size `2^(k + log_blowup)` with
-/// `width` rows per leaf.
+/// of `polynomials` taken from their [`COMMITTED`] group, committed on a domain
+/// of size `2^(k + log_blowup)` with `width` rows per leaf.
 pub(crate) fn extended_evaluations<F: PrimeField, H: MerkleHash<F>>(
     domain: &EvaluationDomain<F>,
     polynomials: &[Polynomial<F, Coeff>],
-    range: Range<usize>,
     log_blowup: u32,
     width: usize,
 ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
@@ -359,7 +356,7 @@ pub(crate) fn extended_evaluations<F: PrimeField, H: MerkleHash<F>>(
     let group = cached_group::<F>(fingerprint::<F, H>(&coeffs, log_n, width))?;
     // The first `2^extended_k` values of an LDE, in bit-reversed order, are
     // those on the extended coset, in bit-reversed order.
-    let evaluations = group.ldes[range].par_iter().map(|lde| Polynomial {
+    let evaluations = group.ldes.par_iter().map(|lde| Polynomial {
         values: (0..1 << extended_k).map(|i| lde[bit_reverse(i, extended_k)]).collect(),
         _marker: PhantomData,
     });
@@ -701,9 +698,8 @@ where
     fn extended_evaluations(
         domain: &EvaluationDomain<F>,
         polynomials: &[Polynomial<F, Coeff>],
-        range: Range<usize>,
     ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
-        extended_evaluations::<F, H>(domain, polynomials, range, LOG_BLOWUP, 2)
+        extended_evaluations::<F, H>(domain, polynomials, LOG_BLOWUP, 2)
     }
 
     fn read_commitment<T>(
