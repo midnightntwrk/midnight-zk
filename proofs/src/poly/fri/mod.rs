@@ -31,7 +31,7 @@ use ff::{Field, PrimeField};
 use merkle::{BATCH, Digest, MerkleHash, MerkleTree, verify_path};
 use midnight_curves::{
     ff_ext::{ExtensionField, WithExtension},
-    fft::best_fft,
+    fft::{best_fft, compute_twiddles, fft_dif_pruned},
 };
 use rayon::prelude::*;
 #[cfg(feature = "dev-curves")]
@@ -192,16 +192,6 @@ pub(crate) fn bit_reverse(i: usize, bits: u32) -> usize {
     }
 }
 
-fn bit_reverse_permute<T>(values: &mut [T]) {
-    let bits = values.len().trailing_zeros();
-    for i in 0..values.len() {
-        let j = bit_reverse(i, bits);
-        if i < j {
-            values.swap(i, j);
-        }
-    }
-}
-
 /// A primitive `2^log_n`-th root of unity.
 pub(crate) fn root_of_unity<F: PrimeField>(log_n: u32) -> F {
     assert!(
@@ -262,8 +252,8 @@ pub(crate) fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
                 g_j *= g;
             }
         });
-    best_fft(&mut values, root_of_unity::<F>(log_n), log_n);
-    bit_reverse_permute(&mut values);
+    let twiddles = compute_twiddles(&root_of_unity::<F>(log_n), log_n);
+    fft_dif_pruned(&mut values, &twiddles, coeffs.len());
     values
 }
 
