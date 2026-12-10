@@ -134,22 +134,29 @@ struct Key<'a, F: Field>(&'a Expression<F>);
 
 impl<F: PrimeField> Hash for Key<'_, F> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        discriminant(self.0).hash(state);
-        match self.0 {
-            Expression::Constant(k) => k.to_repr().as_ref().hash(state),
-            Expression::Selector(s) => s.index().hash(state),
-            Expression::Fixed(q) => q.index().hash(state),
-            Expression::Advice(q) => q.index.hash(state),
-            Expression::Instance(q) => q.index.hash(state),
-            Expression::Negated(e) => Key(&**e).hash(state),
-            Expression::Sum(a, b) | Expression::Product(a, b) => {
-                Key(&**a).hash(state);
-                Key(&**b).hash(state);
-            }
-            Expression::Scaled(e, k) => {
-                Key(&**e).hash(state);
-                k.to_repr().as_ref().hash(state);
-            }
+        hash_expression(self.0, 4, state)
+    }
+}
+
+/// Hashes the structure of `expr` down to `depth` levels below its root, so
+/// that equal expressions have equal hashes.
+fn hash_expression<F: PrimeField, H: Hasher>(expr: &Expression<F>, depth: usize, state: &mut H) {
+    discriminant(expr).hash(state);
+    match expr {
+        Expression::Constant(k) => k.to_repr().as_ref().hash(state),
+        Expression::Selector(s) => s.index().hash(state),
+        Expression::Fixed(q) => q.index().hash(state),
+        Expression::Advice(q) => q.index.hash(state),
+        Expression::Instance(q) => q.index.hash(state),
+        _ if depth == 0 => {}
+        Expression::Negated(e) => hash_expression(e, depth - 1, state),
+        Expression::Sum(a, b) | Expression::Product(a, b) => {
+            hash_expression(a, depth - 1, state);
+            hash_expression(b, depth - 1, state);
+        }
+        Expression::Scaled(e, k) => {
+            hash_expression(e, depth - 1, state);
+            k.to_repr().as_ref().hash(state);
         }
     }
 }
