@@ -2,7 +2,9 @@ use std::{collections::BTreeMap, marker::PhantomData};
 
 use ff::PrimeField;
 use midnight_curves::ff_ext::{ExtensionField, WithExtension};
-use rayon::iter::{IntoParallelIterator, IntoParallelRefIterator, ParallelIterator};
+use rayon::iter::{
+    IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, ParallelIterator,
+};
 
 use crate::{
     plonk::{
@@ -14,7 +16,7 @@ use crate::{
         Rotation, commitment::PolynomialCommitmentScheme,
     },
     transcript::{Hashable, Transcript},
-    utils::arithmetic::eval_polynomial,
+    utils::arithmetic::eval_polynomial_seq,
 };
 
 #[derive(Debug)]
@@ -157,14 +159,14 @@ impl<F: WithExtension> Committed<F, Coeff> {
         let evaluate = |poly: &Polynomial<F, Coeff>, x: F::Ext| -> Evaluation<F::Ext> {
             Evaluation {
                 point: x,
-                eval: eval_polynomial(poly, x),
+                eval: eval_polynomial_seq(poly, x),
             }
         };
 
         let evals_map: BTreeMap<PolynomialLabel, Vec<Evaluation<F::Ext>>> = self
             .labels
-            .iter()
-            .zip(self.polys.iter())
+            .par_iter()
+            .zip(self.polys.par_iter())
             .map(|(label, poly)| {
                 let eval_points = argument::eval_points(cs, label, x_rotations);
                 (
