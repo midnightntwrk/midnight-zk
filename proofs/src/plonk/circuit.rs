@@ -1484,6 +1484,8 @@ pub struct Gate<F: Field> {
     name: String,
     constraint_names: Vec<String>,
     polys: Vec<Expression<F>>,
+    /// The largest degree of `polys`.
+    degree: usize,
     /// We track queried selectors separately from other cells, so that we can
     /// use them to trigger debug checks on gates.
     queried_selectors: Vec<Selector>,
@@ -1946,6 +1948,7 @@ impl<F: Field> ConstraintSystem<F> {
         self.gates.push(Gate {
             name: name.into(),
             constraint_names,
+            degree: polys.iter().map(Expression::degree).max().unwrap_or(0),
             polys,
             queried_selectors,
             queried_cells,
@@ -2162,10 +2165,7 @@ impl<F: Field> ConstraintSystem<F> {
         let degree_without_lookup = [
             Some(self.permutation.required_degree()),
             self.trashcans.iter().map(|l| l.required_degree()).max(),
-            self.gates
-                .iter()
-                .flat_map(|gate| gate.polynomials().iter().map(|poly| poly.degree()))
-                .max(),
+            self.gates.iter().map(|gate| gate.degree).max(),
             self.minimum_degree,
         ]
         .iter()
