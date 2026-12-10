@@ -121,12 +121,15 @@ struct Evals<'a, F: VerifierField> {
     advice: &'a [F::AssignedExt],
     fixed: &'a [F::AssignedExt],
     instance: &'a [F::AssignedExt],
-    /// The products computed so far, by their expression.
+    /// The products and sums computed so far, by their expression.
     products: RefCell<HashMap<Key<'a, F>, Product<F>>>,
 }
 
+/// The distinct factors of a product, with their multiplicities.
+type Factors<'a, F> = Vec<(Key<'a, F>, <F as VerifierField>::AssignedExt, u32)>;
+
 /// An expression as a key of [`Evals::products`], hashed by its structure.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Key<'a, F: Field>(&'a Expression<F>);
 
 impl<F: PrimeField> Hash for Key<'_, F> {
@@ -182,6 +185,9 @@ fn add_terms<'a, F: VerifierField>(
                     let mut scale = F::Ext::ONE;
                     let mut factors = vec![];
                     add_factors(layouter, ext_chip, evals, expr, &mut scale, &mut factors)?;
+                    let factors = (factors.iter())
+                        .map(|(_, x, m)| pow(layouter, ext_chip, x, *m))
+                        .collect::<Result<Vec<_>, Error>>()?;
                     let product = match factors.is_empty() {
                         true => None,
                         false => Some(ext_chip.mul_many(layouter, &factors)?),
@@ -206,7 +212,7 @@ fn add_terms<'a, F: VerifierField>(
 /// product of the given `scale`, every constant factor and every non-constant
 /// factor. The constant factors (including the constants of `Scaled` and
 /// `Negated`, and the sums that evaluate to a constant) are multiplied into
-/// `scale`, and the non-constant ones are pushed to `factors`. Sums are not
+/// `scale`, and the non-constant ones are counted in `factors`. Sums are not
 /// expanded: each of them is evaluated (as a linear combination) into a
 /// single factor.
 fn add_factors<'a, F: VerifierField>(
@@ -215,8 +221,15 @@ fn add_factors<'a, F: VerifierField>(
     evals: &Evals<'a, F>,
     expr: &'a Expression<F>,
     scale: &mut F::Ext,
-    factors: &mut Vec<F::AssignedExt>,
+    factors: &mut Factors<'a, F>,
 ) -> Result<(), Error> {
+    let push = |factors: &mut Factors<'a, F>, x| match factors
+        .iter_mut()
+        .find(|(k, ..)| *k == Key(expr))
+    {
+        Some((.., m)) => *m += 1,
+        None => factors.push((Key(expr), x, 1)),
+    };
     match expr {
         Expression::Constant(k) => *scale *= F::Ext::from(*k),
         Expression::Negated(e) => {
@@ -232,17 +245,50 @@ fn add_factors<'a, F: VerifierField>(
             add_factors(layouter, ext_chip, evals, e2, scale, factors)?;
         }
         Expression::Sum(..) | Expression::Selector(_) => {
-            let sum = eval_with(layouter, ext_chip, evals, expr)?;
-            match ext_chip.as_constant(&sum) {
-                Some(k) => *scale *= k,
-                None => factors.push(sum),
+            let cached = evals.products.borrow().get(&Key(expr)).cloned();
+            let (k, sum) = match cached {
+                Some(cached) => cached,
+                None => {
+                    let sum = eval_with(layouter, ext_chip, evals, expr)?;
+                    let cached = match ext_chip.as_constant(&sum) {
+                        Some(k) => (k, None),
+                        None => (F::Ext::ONE, Some(sum)),
+                    };
+                    evals.products.borrow_mut().insert(Key(expr), cached.clone());
+                    cached
+                }
+            };
+            *scale *= k;
+            if let Some(sum) = sum {
+                push(factors, sum)
             }
         }
-        Expression::Fixed(q) => factors.push(evals.fixed[q.index().unwrap()].clone()),
-        Expression::Advice(q) => factors.push(evals.advice[q.index.unwrap()].clone()),
-        Expression::Instance(q) => factors.push(evals.instance[q.index.unwrap()].clone()),
+        Expression::Fixed(q) => push(factors, evals.fixed[q.index().unwrap()].clone()),
+        Expression::Advice(q) => push(factors, evals.advice[q.index.unwrap()].clone()),
+        Expression::Instance(q) => push(factors, evals.instance[q.index.unwrap()].clone()),
     }
     Ok(())
+}
+
+/// `x^m`, for `m > 0`, by square-and-multiply.
+fn pow<F: VerifierField>(
+    layouter: &mut impl Layouter<F>,
+    ext_chip: &F::ExtChip,
+    x: &F::AssignedExt,
+    m: u32,
+) -> Result<F::AssignedExt, Error> {
+    let mut square = x.clone();
+    let mut acc = (m & 1 == 1).then(|| x.clone());
+    for i in 1..u32::BITS - m.leading_zeros() {
+        square = ext_chip.mul(layouter, &square, &square, None)?;
+        if m >> i & 1 == 1 {
+            acc = Some(match acc {
+                Some(acc) => ext_chip.mul(layouter, &acc, &square, None)?,
+                None => square.clone(),
+            });
+        }
+    }
+    Ok(acc.expect("the exponent is positive"))
 }
 
 pub(crate) fn compress_expressions<F: VerifierField>(
