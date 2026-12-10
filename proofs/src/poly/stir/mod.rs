@@ -32,6 +32,7 @@ use std::{
     hash::Hash,
     io::{self, Read},
     marker::PhantomData,
+    ops::Range,
 };
 
 use blake2b_simd::State as Blake2bState;
@@ -41,11 +42,12 @@ use rayon::prelude::*;
 
 use crate::{
     poly::{
-        Error, Polynomial, PolynomialRepresentation, ProverQuery, VerifierQuery,
+        Coeff, Error, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial,
+        PolynomialRepresentation, ProverQuery, VerifierQuery,
         commitment::PolynomialCommitmentScheme,
         fri::{
-            DeepQuotient, FriCommitment, FriGuard, FriParams, bit_reverse, commit, commit_group,
-            deep_quotient, deserialize_commitment, hash_values, lde_ext, leaf_values,
+            self, DeepQuotient, FriCommitment, FriGuard, FriParams, bit_reverse, commit,
+            commit_group, deep_quotient, deserialize_commitment, hash_values, lde_ext, leaf_values,
             merkle::{BATCH, Digest, MerkleHash, verify_multi_path},
             merkle_tree, prover_groups, read_commitment, read_digest, root_of_unity, sample_index,
             write_commitment, write_digest,
@@ -347,6 +349,14 @@ where
         labels: &[PolynomialLabel],
     ) -> FriCommitment {
         commit::<F, B, H>(params, polynomials, labels, LOG_BLOWUP, 1)
+    }
+
+    fn extended_evaluations(
+        domain: &EvaluationDomain<F>,
+        polynomials: &[Polynomial<F, Coeff>],
+        range: Range<usize>,
+    ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
+        fri::extended_evaluations::<F, H>(domain, polynomials, range, LOG_BLOWUP, 1)
     }
 
     fn read_commitment<T>(

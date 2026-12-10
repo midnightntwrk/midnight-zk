@@ -23,6 +23,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read},
     marker::PhantomData,
+    ops::Range,
     sync::{Arc, Mutex},
 };
 
@@ -39,7 +40,8 @@ use {crate::transcript::PoseidonGoldilocks, midnight_curves::goldilocks::Goldilo
 
 use crate::{
     poly::{
-        Error, Polynomial, PolynomialBasis, PolynomialRepresentation, ProverQuery, VerifierQuery,
+        Coeff, Error, EvaluationDomain, ExtendedLagrangeCoeff, Polynomial, PolynomialBasis,
+        PolynomialRepresentation, ProverQuery, VerifierQuery,
         commitment::{Guard, PolynomialCommitmentScheme},
         query::PolynomialLabel,
     },
@@ -327,6 +329,43 @@ fn fingerprint<F: PrimeField, H: MerkleHash<F>>(coeffs: &[&[F]], log_n: u32, wid
     hasher.finish()
 }
 
+/// The group of [`COMMITTED`] of fingerprint `key`, if any.
+fn cached_group<F: PrimeField>(key: u64) -> Option<Arc<CommittedGroup<F>>> {
+    let mut cache = COMMITTED.lock().unwrap();
+    let i = cache.iter().position(|(k, _)| *k == key)?;
+    let entry = cache.remove(i);
+    cache.push(entry.clone());
+    entry.1.downcast::<CommittedGroup<F>>().ok()
+}
+
+/// The evaluations, for [`PolynomialCommitmentScheme::extended_evaluations`],
+/// of `polynomials[range]` taken from the [`COMMITTED`] group of
+/// `polynomials`, committed on a domain of size `2^(k + log_blowup)` with
+/// `width` rows per leaf.
+pub(crate) fn extended_evaluations<F: PrimeField, H: MerkleHash<F>>(
+    domain: &EvaluationDomain<F>,
+    polynomials: &[Polynomial<F, Coeff>],
+    range: Range<usize>,
+    log_blowup: u32,
+    width: usize,
+) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
+    debug_assert_eq!(domain.g_coset, F::MULTIPLICATIVE_GENERATOR);
+    let log_n = domain.k() + log_blowup;
+    let extended_k = domain.extended_k();
+    if extended_k > log_n {
+        return None;
+    }
+    let coeffs: Vec<_> = polynomials.iter().map(|p| &p.values[..]).collect();
+    let group = cached_group::<F>(fingerprint::<F, H>(&coeffs, log_n, width))?;
+    // The first `2^extended_k` values of an LDE, in bit-reversed order, are
+    // those on the extended coset, in bit-reversed order.
+    let evaluations = group.ldes[range].par_iter().map(|lde| Polynomial {
+        values: (0..1 << extended_k).map(|i| lde[bit_reverse(i, extended_k)]).collect(),
+        _marker: PhantomData,
+    });
+    Some(evaluations.collect())
+}
+
 /// The evaluations and tree of the group of polynomials of coefficients
 /// `coeffs`, as in [`commit`], computed again only if they are not among the
 /// most recent ones.
@@ -336,15 +375,9 @@ pub(crate) fn commit_group<F: PrimeField, H: MerkleHash<F>>(
     width: usize,
 ) -> Arc<CommittedGroup<F>> {
     let key = fingerprint::<F, H>(coeffs, log_n, width);
-    let mut cache = COMMITTED.lock().unwrap();
-    if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
-        let entry = cache.remove(i);
-        cache.push(entry.clone());
-        if let Ok(group) = entry.1.downcast::<CommittedGroup<F>>() {
-            return group;
-        }
+    if let Some(group) = cached_group(key) {
+        return group;
     }
-    drop(cache);
     let twiddles = twiddles(log_n);
     let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n, &twiddles)).collect();
     let tree = merkle_tree::<F, F, H>(&ldes, width);
@@ -663,6 +696,14 @@ where
         labels: &[PolynomialLabel],
     ) -> FriCommitment {
         commit::<F, B, H>(params, polynomials, labels, LOG_BLOWUP, 2)
+    }
+
+    fn extended_evaluations(
+        domain: &EvaluationDomain<F>,
+        polynomials: &[Polynomial<F, Coeff>],
+        range: Range<usize>,
+    ) -> Option<Vec<Polynomial<F, ExtendedLagrangeCoeff>>> {
+        extended_evaluations::<F, H>(domain, polynomials, range, LOG_BLOWUP, 2)
     }
 
     fn read_commitment<T>(

@@ -546,11 +546,7 @@ pub(super) fn compute_nu_poly<F: WithExtension, PCS: PolynomialCommitmentScheme<
     } = &trace;
     let fft_domain = &pk.fft_domain;
     // Calculate the advice and instance cosets
-    let advice_cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>> = phase1_committed
-        .polys_of(&pk.vk.cs.advice_labels())
-        .par_iter()
-        .map(|poly| fft_domain.coeff_to_extended(poly.clone()))
-        .collect();
+    let advice_cosets = phase1_committed.extended_of::<PCS>(fft_domain, &pk.vk.cs.advice_labels());
     let instance_cosets: Vec<Polynomial<F, ExtendedLagrangeCoeff>> = instance_polys
         .par_iter()
         .map(|poly| fft_domain.coeff_to_extended(poly.clone()))
