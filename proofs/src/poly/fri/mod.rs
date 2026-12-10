@@ -236,9 +236,15 @@ pub(crate) fn coefficients<F: PrimeField, B: PolynomialRepresentation>(
     values
 }
 
+/// The twiddles of the FFTs of size `2^log_n`, as [`lde`] takes them.
+pub(crate) fn twiddles<F: PrimeField>(log_n: u32) -> Vec<F> {
+    compute_twiddles(&root_of_unity::<F>(log_n), log_n)
+}
+
 /// The evaluations of the polynomial of coefficients `coeffs` on the coset
-/// `g·⟨ω⟩` of size `2^log_n`, in bit-reversed order.
-pub(crate) fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
+/// `g·⟨ω⟩` of size `2^log_n`, in bit-reversed order, given the
+/// [`twiddles`] of size `2^log_n`.
+pub(crate) fn lde<F: PrimeField>(coeffs: &[F], log_n: u32, twiddles: &[F]) -> Vec<F> {
     let mut values = vec![F::ZERO; 1 << log_n];
     values[..coeffs.len()].copy_from_slice(coeffs);
     let g = F::MULTIPLICATIVE_GENERATOR;
@@ -252,8 +258,7 @@ pub(crate) fn lde<F: PrimeField>(coeffs: &[F], log_n: u32) -> Vec<F> {
                 g_j *= g;
             }
         });
-    let twiddles = compute_twiddles(&root_of_unity::<F>(log_n), log_n);
-    fft_dif_pruned(&mut values, &twiddles, coeffs.len());
+    fft_dif_pruned(&mut values, twiddles, coeffs.len());
     values
 }
 
@@ -340,7 +345,8 @@ pub(crate) fn commit_group<F: PrimeField, H: MerkleHash<F>>(
         }
     }
     drop(cache);
-    let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n)).collect();
+    let twiddles = twiddles(log_n);
+    let ldes: Vec<_> = coeffs.par_iter().map(|c| lde(c, log_n, &twiddles)).collect();
     let tree = merkle_tree::<F, F, H>(&ldes, width);
     let group = Arc::new(CommittedGroup { ldes, tree });
     let mut cache = COMMITTED.lock().unwrap();
@@ -354,13 +360,12 @@ pub(crate) fn commit_group<F: PrimeField, H: MerkleHash<F>>(
 /// The evaluations, as in [`lde`], of the polynomial over `E` of coefficients
 /// `coeffs`, computed through those of its coordinates.
 pub(crate) fn lde_ext<F: PrimeField, E: ExtensionField<F>>(coeffs: &[E], log_n: u32) -> Vec<E> {
+    let twiddles = twiddles(log_n);
     let coords: Vec<_> = (0..E::DEGREE)
         .into_par_iter()
         .map(|i| {
-            lde(
-                &coeffs.iter().map(|c| c.coord(i)).collect::<Vec<_>>(),
-                log_n,
-            )
+            let coords: Vec<_> = coeffs.iter().map(|c| c.coord(i)).collect();
+            lde(&coords, log_n, &twiddles)
         })
         .collect();
     let basis = basis::<F, E>();
