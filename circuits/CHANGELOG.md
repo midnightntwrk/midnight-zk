@@ -17,7 +17,7 @@ We use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [7.3.1]
 ### Fixed
-* `NativeGadget::bounded_of_element`, and hence `lower_than`, returns a synthesis error on a known value that does not fit in the bound instead of panicking [#746](https://github.com/midnightntwrk/midnight-zk/pull/746)
+* `NativeGadget::bounded_of_element`, and hence `lower_than`, returns a synthesis error on a known value that does not fit in the bound instead of panicking [#747](https://github.com/midnightntwrk/midnight-zk/pull/747)
 
 ## [7.3.0]
 ### Added
