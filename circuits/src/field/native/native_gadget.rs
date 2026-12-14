@@ -311,6 +311,10 @@ impl<F: CircuitField> ComparisonInstructions<F, AssignedNative<F>> for NativeGad
             Self::MAX_BOUND_IN_BITS,
         );
 
+        x.value()
+            .error_if_known_and(|v| v.to_biguint().bits() > n as u64)
+            .map_err(|_| Error::Synthesis(format!("value does not fit in {n} bits")))?;
+
         self.assert_lower_than_fixed(layouter, x, &(BigUint::from(1u32) << n))?;
         Ok(AssignedBounded::to_assigned_bounded_unsafe(x, n as u32))
     }

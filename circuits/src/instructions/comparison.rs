@@ -477,6 +477,23 @@ pub(crate) mod tests {
                 "bounded_of_element",
             );
             cost_model = false;
-        })
+        });
+
+        // Out-of-range values are rejected at synthesis with an error.
+        for (x, bound) in [(2, 1), (8, 3), (1 << 20, 20)] {
+            let circuit = TestCircuit::<F, Assigned, Chip> {
+                x: Assigned::Element::from(x),
+                y: Assigned::Element::from(0),
+                expected: false,
+                n: bound,
+                operation: Op::BoundedOfElement,
+                _marker: PhantomData,
+            };
+            let res = MockProver::run(&circuit, vec![vec![], vec![]]);
+            assert!(
+                matches!(res, Err(Error::Synthesis(_))),
+                "x = {x}, bound = {bound}"
+            );
+        }
     }
 }
