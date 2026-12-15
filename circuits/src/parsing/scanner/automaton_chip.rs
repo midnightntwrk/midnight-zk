@@ -404,6 +404,18 @@ where
             AutomatonParser::Static(spec) => self.config.static_library[spec].clone().1,
             AutomatonParser::Dynamic(regex) => regex.to_automaton(),
         };
+        // Sanity check: check that offsetting the states does not create collisions
+        // between automata transitions. Should be enforced by the automaton library,
+        // unless bugged.
+        let nb_states = raw_automaton.nb_states;
+        assert!(
+            (raw_automaton.transitions.iter())
+                .flat_map(|(s, inner)| inner.values().map(|(t, _)| *t).chain([*s]))
+                .chain(raw_automaton.final_states.iter().copied())
+                .chain([raw_automaton.initial_state])
+                .all(|state| state < nb_states),
+            "bug in automaton library: improper state numbering"
+        );
 
         let offset = {
             let mut ms = self.max_state.borrow_mut();

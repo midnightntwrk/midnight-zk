@@ -425,6 +425,10 @@ where
     ///
     /// <https://datatracker.ietf.org/doc/html/rfc8259>
     ///
+    /// **Restriction:** only ASCII content is accepted. Non-ASCII characters
+    /// must be written as `\uXXXX` escapes; raw multi-byte UTF-8 characters
+    /// are rejected.
+    ///
     /// These strings are used to specify atomic data in .json files and are
     /// defined by the following properties:
     ///
@@ -444,7 +448,7 @@ where
     /// 0x22 (
     ///   [0x20-0x21]        |
     ///   [0x23-0x5B]        |
-    ///   [0x5D-0x10FFFF]    |
+    ///   [0x5D-0x7F]        |
     ///   \\["\\/bfnrt]      |
     ///   \\u[0-9a-fA-F]{4}
     /// )* 0x22

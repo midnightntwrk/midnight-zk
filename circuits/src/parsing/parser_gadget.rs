@@ -11,7 +11,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{cmp::min, marker::PhantomData};
+use std::{
+    cmp::{max, min},
+    marker::PhantomData,
+};
 
 use midnight_proofs::{circuit::Layouter, plonk::Error};
 use num_bigint::BigUint;
@@ -62,6 +65,10 @@ where
     /// # Unsatisfiable Circuit
     ///
     /// If `idx` is not in the range `[0, |sequence| - len]`.
+    ///
+    /// # Panics
+    ///
+    /// If `len > |sequence|`.
     fn get_subsequence(
         &self,
         layouter: &mut impl Layouter<F>,
@@ -71,6 +78,7 @@ where
     ) -> Result<Vec<AssignedNative<F>>, Error> {
         let native = &self.native_gadget;
         let n = sequence.len();
+        assert!(len <= n, "get_subsequence: len ({len}) > |sequence| ({n})");
         native.assert_lower_than_fixed(layouter, idx, &BigUint::from(n - len + 1))?;
 
         let default = self.native_gadget.assign_fixed(layouter, F::default())?;
@@ -97,6 +105,10 @@ where
     /// # Unsatisfiable Circuit
     ///
     /// If `idx` is not in the range `[0, |sequence| - len]`.
+    ///
+    /// # Panics
+    ///
+    /// If `len > |sequence|`.
     pub fn fetch_bytes(
         &self,
         layouter: &mut impl Layouter<F>,
@@ -106,6 +118,7 @@ where
     ) -> Result<Vec<AssignedByte<F>>, Error> {
         let native = &self.native_gadget;
         let n = sequence.len();
+        assert!(len <= n, "fetch_bytes: len ({len}) > |sequence| ({n})");
         native.assert_lower_than_fixed(layouter, idx, &BigUint::from(n - len + 1))?;
 
         // We will aggregate the bytes while they fit in a single native value.
@@ -131,7 +144,7 @@ where
             layouter,
             idx,
             nb_bytes_per_chunk.into(),
-            Some((1u64 << 18).into()),
+            Some(max(n - len, nb_bytes_per_chunk).into()),
         )?;
 
         // Add 1 because the index of interest could be between 2 chunks, even if
