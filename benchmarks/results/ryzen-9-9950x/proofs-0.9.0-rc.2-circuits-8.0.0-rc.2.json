@@ -1,0 +1,319 @@
+{
+  "schema_version": 1,
+  "environment": {
+    "commit": "1a68fcb73f4c",
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "logical_cores": 32,
+    "os": "linux x86_64"
+  },
+  "cases": [
+    {
+      "workload": "zswap_output",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "cf19ddcbee06283f71dbe3dcfaab2c4857c22a28136001e87b3c70e358ee3cad",
+      "proof_bytes": 4516,
+      "samples_ns": [
+        99047868,
+        98302640,
+        98400885,
+        96155405,
+        95051185
+      ],
+      "verify_ns": [
+        2141836,
+        1985563,
+        1940518,
+        1910742,
+        1894142
+      ]
+    },
+    {
+      "workload": "zswap_output",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "cf865447b6d588f62468b6e532218c96be93d50bc5bc8e915e85707ce60bab7f",
+      "proof_bytes": 3908,
+      "samples_ns": [
+        138426105,
+        134657380,
+        133205939,
+        131722317,
+        137034607
+      ],
+      "verify_ns": [
+        1816977,
+        1653190,
+        1604699,
+        1585883,
+        1613545
+      ]
+    },
+    {
+      "workload": "poseidon",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 14,
+      "vk_hash": "0ddbfb92753dd302eb9207665d60ac4bb98cf00d11cad1ff58747fc2a947a935",
+      "proof_bytes": 2964,
+      "samples_ns": [
+        163897931,
+        152687293,
+        152653710,
+        155043491,
+        152395496
+      ],
+      "verify_ns": [
+        1705628,
+        1667116,
+        1870767,
+        1631859,
+        1631008
+      ]
+    },
+    {
+      "workload": "poseidon",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 14,
+      "vk_hash": "061da7ea1c0786de4b47293655b7b3be5b5b33dd3396cfb3211d189e64753580",
+      "proof_bytes": 2452,
+      "samples_ns": [
+        218040379,
+        219671477,
+        217737461,
+        215945241,
+        223813303
+      ],
+      "verify_ns": [
+        1403582,
+        1294507,
+        1273978,
+        1229886,
+        1264882
+      ]
+    },
+    {
+      "workload": "sha_preimage",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "f7c2e6e73b31fafe0fb54d118b13f82f0f8cb9f43c8a0b7f83b54e7863f1f297",
+      "proof_bytes": 4020,
+      "samples_ns": [
+        68446386,
+        68499555,
+        64054131,
+        65405685,
+        65925840
+      ],
+      "verify_ns": [
+        1939135,
+        1865197,
+        1769137,
+        1803091,
+        1772042
+      ]
+    },
+    {
+      "workload": "sha_preimage",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 13,
+      "vk_hash": "60ace93e7ef30c874d5deeeacccaf4a7e0b43988f178ab3a6100a3b70eccc548",
+      "proof_bytes": 3476,
+      "samples_ns": [
+        99107450,
+        99574456,
+        99501509,
+        102708311,
+        97978333
+      ],
+      "verify_ns": [
+        1620989,
+        1469415,
+        1443616,
+        1422657,
+        1427807
+      ]
+    },
+    {
+      "workload": "ecdsa",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 15,
+      "vk_hash": "a95e2d84859d467bf582ec063d201a10863e8a39531f8f53f959f0024769fb99",
+      "proof_bytes": 6132,
+      "samples_ns": [
+        646711266,
+        649183109,
+        648444464,
+        651741356,
+        651784667
+      ],
+      "verify_ns": [
+        3189389,
+        2879649,
+        2848391,
+        2808736,
+        2884418
+      ]
+    },
+    {
+      "workload": "ecdsa",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 15,
+      "vk_hash": "923fe16971e874c962f4d9ece6f2ae6f6284bc5e85569472589645cacdd09ad2",
+      "proof_bytes": 5236,
+      "samples_ns": [
+        794273680,
+        773033068,
+        767730125,
+        772555653,
+        784606506
+      ],
+      "verify_ns": [
+        2156132,
+        1918547,
+        1818660,
+        1833978,
+        1832586
+      ]
+    },
+    {
+      "workload": "schnorr",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 10,
+      "vk_hash": "57c15ecf476ba093fb0e5941becfa787551fd8114216ca7860eda2191dd19c09",
+      "proof_bytes": 3348,
+      "samples_ns": [
+        24169614,
+        23897594,
+        26854558,
+        25704923,
+        24319966
+      ],
+      "verify_ns": [
+        1726797,
+        1656405,
+        1634544,
+        1657037,
+        1709735
+      ]
+    },
+    {
+      "workload": "schnorr",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 10,
+      "vk_hash": "86da550d7499df3b06452a85584095c0ae26c86ffe4554a6da6f5510749f480d",
+      "proof_bytes": 2708,
+      "samples_ns": [
+        30768736,
+        30775299,
+        30683968,
+        30555617,
+        30366773
+      ],
+      "verify_ns": [
+        1318001,
+        1247679,
+        1228082,
+        1212333,
+        1233964
+      ]
+    },
+    {
+      "workload": "jwt",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 17,
+      "vk_hash": "c75ccdce08a18ade8fc47cae9beffbfa174eab8f977919c321f3678e66ebb847",
+      "proof_bytes": 7044,
+      "samples_ns": [
+        1820527083,
+        1785234635,
+        1780884430,
+        1802059049,
+        1829086631
+      ],
+      "verify_ns": [
+        3467090,
+        3228954,
+        3336295,
+        3576656,
+        3444869
+      ]
+    },
+    {
+      "workload": "aggregation",
+      "pcs": "kzg",
+      "threads": 32,
+      "k": 16,
+      "vk_hash": "75869caf64c622afbbb131764accb064de06b1d4c9db0b371499bb1d44eefa32",
+      "proof_bytes": 5508,
+      "samples_ns": [
+        1066166494,
+        1048265412,
+        1057262972,
+        1045982252,
+        1052459434
+      ],
+      "verify_ns": [
+        3064596,
+        2962184,
+        2848190,
+        2747291,
+        2652984
+      ]
+    },
+    {
+      "workload": "aggregation",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 16,
+      "vk_hash": "95ed92a91a12d2cc3715fc323293953dda4ab5186b4f8088aa3705e8884f647b",
+      "proof_bytes": 4532,
+      "samples_ns": [
+        1296122182,
+        1297254765,
+        1282760050,
+        1290635435,
+        1303698697
+      ],
+      "verify_ns": [
+        2171471,
+        1985853,
+        1909821,
+        1885455,
+        1851070
+      ]
+    },
+    {
+      "workload": "ivc_step",
+      "pcs": "fflonk-t8",
+      "threads": 32,
+      "k": 15,
+      "vk_hash": "f9126763803942187b3da51e608435c32de9e0786e7edb3b0726775af8233036",
+      "proof_bytes": 4820,
+      "samples_ns": [
+        845300527,
+        837786550,
+        843998135,
+        839291802,
+        833862272
+      ],
+      "verify_ns": [
+        4600556,
+        4304891,
+        4271208,
+        4251801,
+        4232295
+      ]
+    }
+  ]
+}
