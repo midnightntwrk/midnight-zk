@@ -3,7 +3,12 @@
 # migrating to the elliptic-curve 0.14 crate line (k256 0.14), which has no
 # stable release yet.
 # TODO: drop once midnight-curves moves to elliptic-curve 0.14.
+#
+# curve25519-dalek 4.1 (midnight-curves) only uses the affected AVX-512 backend
+# when built with nightly; we build on stable. The fix (>= 5.1) needs group 0.14.
+# TODO: drop once midnight-curves moves to group 0.14.
 [advisories]
 ignore = [
     "RUSTSEC-2026-0387", # crypto-bigint 0.5: timing variability in constant-time ops
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1: AVX-512 backend scalar multiplication bug
 ]
