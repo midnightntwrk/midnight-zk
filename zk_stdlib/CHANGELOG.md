@@ -11,6 +11,10 @@ We use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 ### Removed
 
+## [2.4.1]
+### Changed
+* Bump `midnight-circuits` to 7.3.1 [#747](https://github.com/midnightntwrk/midnight-zk/pull/747)
+
 ## [2.4.0]
 ### Changed
 * Bump `midnight-circuits` to 7.3.0 [#614](https://github.com/midnightntwrk/midnight-zk/pull/614)

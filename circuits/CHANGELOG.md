@@ -15,6 +15,10 @@ We use [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+## [7.3.1]
+### Fixed
+* `NativeGadget::bounded_of_element`, and hence `lower_than`, returns a synthesis error on a known value that does not fit in the bound instead of panicking [#747](https://github.com/midnightntwrk/midnight-zk/pull/747)
+
 ## [7.3.0]
 ### Added
 * Added the `is_collapsed` function to [#553](https://github.com/midnightntwrk/midnight-zk/pull/553/)
