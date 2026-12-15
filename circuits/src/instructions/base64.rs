@@ -29,9 +29,17 @@ pub trait Base64Instructions<F: CircuitField> {
     /// the decoded ASCII string as a vector of [AssignedByte].
     /// If `padded` is selected, the input length must be a multiple of 4.
     ///
+    /// The input is first converted to the standard alphabet (`-` to `+`, `_`
+    /// to `/`), so `+` and `/` are also accepted, as well as inputs mixing both
+    /// alphabets.
+    ///
     /// The length of the output is always 3/4 of the padded input's length.
-    /// In order to reach this length, the output will be completed with one or
-    /// two ASCII_ZERO chars if necessary.
+    /// In order to reach this length, the output is completed with one or two
+    /// bytes if necessary. They are zero for canonical inputs, but
+    /// non-canonical ones (nonzero trailing bits before the padding) are
+    /// accepted and those bits end up in the completion bytes: e.g. `"QR=="`
+    /// decodes to `[0x41, 0x10, 0x00]`, while `"QQ=="` decodes to
+    /// `[0x41, 0x00, 0x00]`.
     ///
     /// # Panics
     ///
@@ -48,8 +56,12 @@ pub trait Base64Instructions<F: CircuitField> {
     /// If `padded` is selected, the input length must be a multiple of 4.
     ///
     /// The length of the output is always 3/4 of the padded input's length.
-    /// In order to reach this length, the output will be completed with one or
-    /// two ASCII_ZERO chars if necessary.
+    /// In order to reach this length, the output is completed with one or two
+    /// bytes if necessary. They are zero for canonical inputs, but
+    /// non-canonical ones (nonzero trailing bits before the padding) are
+    /// accepted and those bits end up in the completion bytes: e.g. `"QR=="`
+    /// decodes to `[0x41, 0x10, 0x00]`, while `"QQ=="` decodes to
+    /// `[0x41, 0x00, 0x00]`.
     ///
     /// # Panics
     ///
@@ -109,6 +121,7 @@ pub trait Base64VarInstructions<F: CircuitField, const M: usize, const A: usize>
     /// Variable length equivalent of `decode_base64_url` in
     /// `Base64Instructions`. Inputs must always be padded apropriately
     /// according to the base64 format.
+    /// Like it, it also accepts the standard alphabet and mixed inputs.
     fn var_decode_base64url<const M_OUT: usize, const A_OUT: usize>(
         &self,
         layouter: &mut impl Layouter<F>,

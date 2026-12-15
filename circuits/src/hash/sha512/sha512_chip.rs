@@ -1232,8 +1232,8 @@ impl<F: CircuitField> Sha512Chip<F> {
              * ~W.11  + ~W.01a
              + 4^63 * ~W.01c + 4^60 * ~W.03a + 4^47 * ~W.13a + 4^34 * ~W.13b + 4^21 * ~W.13c + 4^18
              * ~W.03b + 4^7  * ~W.11 + 4^6  * ~W.01a + 4^5  * ~W.01b + ~W.05
-             + 4^63 * ~W.05  + 4^62 * ~W.06  + 4^57 * ~W.13b + 4^56 * ~W.13c + 4^53 * ~W.02  + 4^40
-             * ~W.13a + 4^27 * ~W.12 + 4^14 * ~W.12  + 4^11 * ~W.03b + ~W.11
+             + 4^63 * ~W.01a + 4^62 * ~W.01b + 4^57 * ~W.05  + 4^56 * ~W.01c + 4^53 * ~W.03a + 4^40
+             * ~W.13a + 4^27 * ~W.13b + 4^14 * ~W.13c + 4^11 * ~W.03b + ~W.11
 
         The output is Evn.
 
@@ -1501,7 +1501,7 @@ impl<F: CircuitField> Sha512Chip<F> {
               + 4^15 * ~A.13b + 4^2  * ~A.13c + ~A.02
 
         and the following is checked with a custom gate with selector
-        q_add_mod_2_32:
+        q_add_mod_2_64:
 
             S0 + S1 + S2 + S3 + S4 + S5 + S6 = A + carry * 2^64
 
@@ -1681,7 +1681,7 @@ impl<F: CircuitField> Sha512Chip<F> {
           W.01c * (W.01c - 1) = 0
 
         and the following is checked with a custom gate with selector
-        q_add_mod_2_32:
+        q_add_mod_2_64:
 
           S0 + S1 + S2 + S3 + S4 + S5 + S6 = W.i + carry * 2^64
 
@@ -1803,6 +1803,12 @@ impl<F: CircuitField> Sha512Chip<F> {
     /// # Panics
     ///
     /// If the more than 7 summands are provided.
+    ///
+    /// # WARNING
+    ///
+    /// This function does not constrain the result to be in the range
+    /// [0, 2^64), it is the caller's responsibility to do so.
+    /// Without such check, this function would be unsound.
     fn assign_add_mod_2_64(
         &self,
         region: &mut Region<'_, F>,

@@ -96,7 +96,9 @@ pub enum StdLibParser {
     /// In particular, the `string` token above refers to JSON strings. This
     /// parser notably enforces the low-level requirements of JSON strings,
     /// such as being UTF-8 encoded or correctly escaped, as required in
-    /// [RFC 8259](https://datatracker.ietf.org/doc/html/rfc8259) §7.
+    /// [RFC 8259](https://datatracker.ietf.org/doc/html/rfc8259) §7. The
+    /// `number` token, however, only accepts non-negative integers (`[0-9]+`):
+    /// signs, fractions and exponents are rejected.
     ///
     /// # Disclaimer
     ///

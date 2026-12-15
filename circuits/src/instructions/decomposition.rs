@@ -43,10 +43,10 @@ where
     /// element in little-endian.
     ///
     /// The number of bits (the length of the resulting vector) can be
-    /// specified, but will be capped at `Self::Assigned::Element::NUM_BITS`. If
-    /// unspecified, the resulting vector will contain exactly
-    /// `Self::Assigned::Element::NUM_BITS` bits (the minimum number of bits
-    /// necessary to represent any element).
+    /// specified, but must not exceed `Self::Assigned::Element::NUM_BITS`
+    /// (implementations may panic otherwise). If unspecified, the resulting
+    /// vector will contain exactly `Self::Assigned::Element::NUM_BITS` bits
+    /// (the minimum number of bits necessary to represent any element).
     ///
     /// If `enforce_canonical = true`, the output will be enforced to be in
     /// **canonical form**, i.e. the underlying system of constraints can
@@ -110,8 +110,9 @@ where
     /// constraints.
     ///
     /// The number of bytes (the length of the resulting vector) can be
-    /// specified, but will be capped at
-    /// `ceil(Self::Assigned::Element::NUM_BITS / 8)`. If unspecified, the
+    /// specified, but must not exceed
+    /// `ceil(Self::Assigned::Element::NUM_BITS / 8)` (implementations may panic
+    /// otherwise). If unspecified, the
     /// resulting vector will contain exactly
     /// `ceil(Self::Assigned::Element::NUM_BITS / 8)` bytes (the minimum number
     /// of bytes necessary to represent any element).
