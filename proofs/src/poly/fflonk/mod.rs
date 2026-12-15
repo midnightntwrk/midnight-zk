@@ -297,7 +297,8 @@ where
                 for root in cached_roots(&mut roots_cache, *x, t).ok_or(Error::OpeningError)? {
                     let eval = eval_polynomial_seq(&f_evals, *root);
                     let label = Collection(labels.clone());
-                    inner_queries.push(VerifierQuery::new(*root, *commitment, label, eval));
+                    let query = VerifierQuery::new(*root, *commitment, label, eval);
+                    inner_queries.push(query.with_root_of(*x, t));
                 }
             }
         }

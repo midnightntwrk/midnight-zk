@@ -196,6 +196,55 @@ pub fn eval_interpolant<F: Field>(points: &[F], evals: &[F], x: F) -> (F, F) {
     (sum, vanishing_inv)
 }
 
+/// A point `x` and all its `t`-th roots `p`, each with an evaluation:
+/// `(x, [(p, eval)])`.
+pub(crate) type Coset<F> = (F, Vec<(F, F)>);
+
+/// The evaluation at `z` of the polynomial interpolating the given cosets of
+/// points with their evaluations, as the pair `(s, v)` of [`eval_interpolant`]:
+/// here `v = 1 / Z(z)`, for `Z(X) = Π_j (X^t - x_j)` the vanishing polynomial
+/// of the cosets.
+///
+/// The Lagrange basis at `p` in coset `j` is
+/// `Z(z) p / ((z - p) t x_j Π_{k≠j} (x_j - x_k))`.
+///
+/// # Panics
+///
+/// If `z` is one of the points, or if the `x_j` of the cosets are not distinct
+/// and non-zero.
+pub(crate) fn eval_interpolant_on_cosets<F: PrimeField>(
+    t: usize,
+    cosets: &[Coset<F>],
+    z: F,
+) -> (F, F) {
+    let z_pow_t = z.pow_vartime([t as u64]);
+    let vanishing: F = cosets.iter().map(|(x, _)| z_pow_t - x).product();
+
+    // The evaluation is
+    // `Z(z) · Σ_j Σ_p eval_p p / ((z - p) t x_j Π_{k≠j} (x_j - x_k))`.
+    let mut denoms: Vec<F> = (cosets.iter().enumerate())
+        .flat_map(|(j, (xj, coset))| {
+            // t x_j Π_{k≠j} (x_j - x_k)
+            let den = (cosets.iter().enumerate())
+                .filter(|(k, _)| *k != j)
+                .fold(F::from(t as u64) * xj, |acc, (_, (xk, _))| acc * (*xj - xk));
+            coset.iter().map(move |(p, _)| (z - p) * den)
+        })
+        .chain([vanishing])
+        .collect();
+    assert!(
+        denoms.iter().all(|denom| !denom.is_zero_vartime()),
+        "z is an interpolation point, or the cosets are not distinct and non-zero"
+    );
+    denoms.iter_mut().batch_invert();
+    let vanishing_inv = denoms.pop().unwrap();
+    let sum = (cosets.iter().flat_map(|(_, coset)| coset))
+        .zip(&denoms)
+        .map(|((p, eval), denom)| *eval * p * denom)
+        .sum();
+    (sum, vanishing_inv)
+}
+
 /// The quotient of `poly`, in coefficient form, by `∏_i (X - roots_i)`,
 /// discarding the remainder.
 ///
@@ -486,5 +535,29 @@ fn test_eval_interpolant() {
         assert_eq!(sum, eval_polynomial(&poly, x) * vanishing_inv);
         let vanishing: Scalar = points.iter().map(|point| x - point).product();
         assert_eq!(vanishing_inv * vanishing, Scalar::ONE);
+    }
+}
+
+#[test]
+fn test_eval_interpolant_on_cosets() {
+    for t in [2usize, 4, 8] {
+        let omega = Scalar::ROOT_OF_UNITY.pow_vartime([1u64 << (Scalar::S - t.trailing_zeros())]);
+        for nb_cosets in 1..=3 {
+            let cosets: Vec<Coset<Scalar>> = (0..nb_cosets)
+                .map(|_| {
+                    let r = Scalar::random(OsRng);
+                    let roots = std::iter::successors(Some(r), |p| Some(*p * omega)).take(t);
+                    let coset = roots.map(|p| (p, Scalar::random(OsRng))).collect();
+                    (r.pow_vartime([t as u64]), coset)
+                })
+                .collect();
+            let (points, evals): (Vec<_>, Vec<_>) =
+                cosets.iter().flat_map(|(_, coset)| coset.iter().copied()).unzip();
+            let z = Scalar::random(OsRng);
+            assert_eq!(
+                eval_interpolant_on_cosets(t, &cosets, z),
+                eval_interpolant(&points, &evals, z)
+            );
+        }
     }
 }

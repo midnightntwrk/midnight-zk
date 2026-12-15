@@ -49,9 +49,9 @@ use crate::{
     transcript::{Hashable, Transcript, TranscriptField},
     utils::{
         arithmetic::{
-            CurveAffine, CurveExt, divide_by_roots, eval_interpolant, eval_polynomial,
-            evals_inner_product, inner_product, kate_division, parallelize, powers, truncate,
-            truncated_powers,
+            Coset, CurveAffine, CurveExt, divide_by_roots, eval_interpolant,
+            eval_interpolant_on_cosets, eval_polynomial, evals_inner_product, inner_product,
+            kate_division, parallelize, powers, truncate, truncated_powers,
         },
         helpers::{ProcessedSerdeObject, SerdeFormat},
     },
@@ -62,6 +62,29 @@ use crate::{
 /// least this many variable-base terms. A set with fewer keeps its terms,
 /// scaled by `x4` one by one.
 pub const COLLAPSE_THRESHOLD: usize = 4;
+
+/// Groups `points` and their `evals` by the coset they were given as roots of,
+/// if every point was, each coset is whole and `t > 1`.
+fn as_cosets<F: Field + Hash>(
+    points: &[F],
+    evals: &[F],
+    roots_of: &HashMap<F, (F, usize)>,
+) -> Option<(usize, Vec<Coset<F>>)> {
+    let mut t = None;
+    let mut cosets: Vec<Coset<F>> = Vec::new();
+    for (point, eval) in points.iter().zip(evals) {
+        let (x, point_t) = roots_of.get(point)?;
+        if *t.get_or_insert(*point_t) != *point_t {
+            return None;
+        }
+        match cosets.iter_mut().find(|(y, _)| y == x) {
+            Some((_, coset)) => coset.push((*point, *eval)),
+            None => cosets.push((*x, vec![(*point, *eval)])),
+        }
+    }
+    let t = t.filter(|t| *t > 1)?;
+    cosets.iter().all(|(_, coset)| coset.len() == t).then_some((t, cosets))
+}
 
 /// The order in which the multi-open argument takes its point sets, given the
 /// number of points and of variable-base polynomials of every set: the sets
@@ -423,6 +446,11 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
             })
             .collect::<Result<_, Error>>()?;
 
+        // The coset of every point given as a root: `point -> (x, t)`.
+        let roots_of: HashMap<_, _> = (queries.iter())
+            .filter_map(|q| q.root_of.map(|root_of| (q.point, root_of)))
+            .collect();
+
         let kzg_queries = queries
             .iter()
             .map(|query| (query.label.clone(), query.point, query.eval))
@@ -486,7 +514,10 @@ impl<E: KZGEngine> PolynomialCommitmentScheme<E::Fr> for KZGCommitmentScheme<E> 
                 E::Fr::ZERO,
                 |acc_eval, ((points, evals), proof_eval)| {
                     // eval = (proof_eval - r_eval) / prod_i (x3 - point_i)
-                    let (sum, vanishing_inv) = eval_interpolant(points, evals, x3);
+                    let (sum, vanishing_inv) = match as_cosets(points, evals, &roots_of) {
+                        Some((t, cosets)) => eval_interpolant_on_cosets(t, &cosets, x3),
+                        None => eval_interpolant(points, evals, x3),
+                    };
                     let eval = *proof_eval * vanishing_inv - sum;
                     acc_eval * &(x2) + &eval
                 },

@@ -138,6 +138,9 @@ pub struct VerifierQuery<'com, F: PrimeField, PCS: PolynomialCommitmentScheme<F>
     pub(crate) label: PolynomialLabel,
     /// Evaluation of polynomial at query point.
     pub(crate) eval: F,
+    /// `Some((x, t))` if `point` is one of the `t`-th roots of `x`, and the
+    /// commitment is queried at all of them.
+    pub(crate) root_of: Option<(F, usize)>,
 }
 
 impl<'com, F, PCS> VerifierQuery<'com, F, PCS>
@@ -157,6 +160,16 @@ where
             commitment,
             label,
             eval,
+            root_of: None,
         }
+    }
+
+    /// Marks `self.point` as one of the `t`-th roots of `x`.
+    ///
+    /// The caller guarantees that the commitment is queried at all `t` roots of
+    /// `x`, and that `point^t = x`.
+    pub(crate) fn with_root_of(mut self, x: F, t: usize) -> Self {
+        self.root_of = Some((x, t));
+        self
     }
 }
