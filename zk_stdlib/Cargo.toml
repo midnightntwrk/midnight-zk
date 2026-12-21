@@ -42,7 +42,7 @@ rand_chacha = { workspace = true }
 goldenfile = "=1.8.0"
 num-bigint = { workspace = true, features = ["rand"] }
 serde_json = { workspace = true }
-itertools = "0.15"
+itertools = "0.16"
 dhat = "0.3"
 bellman = "0.14.0"
 serial_test = "3.2.0"
